@@ -56,7 +56,9 @@ Inspection reads identification, stored profile-0 setting 7, and SPL indices
 0–7. It does **not** enumerate supported commands: Mera has no implemented
 command-inventory query. A successful inspection means only that these reads
 worked. The probe rejects Ble20 devices rather than sending Mera procedures to
-them. No write is made in inspection mode.
+them. No write is made in inspection mode. SPL parsing accepts complete declared
+records followed by zero padding (observed on HB2503EU354357); truncated records,
+wrong index echoes, and nonzero trailing data are rejected.
 
 For the actual experiment, use the normal controls to ensure seat temperature
 is already above 0. Leave the proximity range and allow normal heating to cease.

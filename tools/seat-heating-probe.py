@@ -33,8 +33,13 @@ def emit(event, **fields):
 
 
 def decode_spl(raw):
-    if len(raw) != 1 + 5 * len(SPL_IDS) or raw[0] != len(SPL_IDS):
+    record_end = 1 + 5 * len(SPL_IDS)
+    if len(raw) < record_end or raw[0] != len(SPL_IDS):
         raise ValueError("Incomplete or unexpected SPL response; no command sent")
+    # Real Mera replies can contain a zero-filled transport tail after the
+    # declared records. Accept that padding, but never ignore nonzero data.
+    if any(raw[record_end:]):
+        raise ValueError("Unexpected nonzero SPL trailing data; no command sent")
     values = {}
     for position, expected in enumerate(SPL_IDS):
         offset = 1 + position * 5

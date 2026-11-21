@@ -48,9 +48,20 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
     def test_spl_requires_complete_correct_indices(self):
         raw = bytes([8]) + b"".join(bytes([i]) + struct.pack("<I", i * 10) for i in range(8))
         self.assertEqual(probe.decode_spl(raw)[7], 70)
-        for invalid in (b"", raw[:-1], raw + b"\x00", bytes([7]) + raw[1:], raw[:6] + b"\x00" + raw[7:]):
+        self.assertEqual(probe.decode_spl(raw + bytes(23)), probe.decode_spl(raw))
+        for invalid in (b"", raw[:-1], raw + b"\x01", bytes([7]) + raw[1:], raw[:6] + b"\x00" + raw[7:]):
             with self.assertRaises(ValueError):
                 probe.decode_spl(invalid)
+
+    def test_real_mera_padded_idle_response(self):
+        raw = bytes.fromhex(
+            "080000000000010000000002000000000300000000040000000005000000000600000000"
+            "07000000000000000000000000000000000000000000000000"
+        )
+        self.assertGreater(len(raw), 41)
+        values = probe.decode_spl(raw)
+        self.assertEqual(values, dict.fromkeys(range(8), 0))
+        probe.require_idle(values, 3)
 
     def test_default_action_is_read_only(self):
         args = probe.parser().parse_args([])
