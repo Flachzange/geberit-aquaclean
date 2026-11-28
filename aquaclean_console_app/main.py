@@ -10,7 +10,6 @@ import sys
 import time
 import importlib.metadata
 from datetime import datetime, timezone
-from queue  import Queue, Empty
 from aiorun import run, shutdown_waits_for
 
 from bleak import BleakScanner
@@ -471,6 +470,12 @@ class NullMqttService:
         self.ToggleLadyShower             = myEvent.EventHandler()
         self.ToggleDryer                  = myEvent.EventHandler()
         self.ToggleOrientationLight       = myEvent.EventHandler()
+        self.OrientationLightOff          = myEvent.EventHandler()
+        self.OrientationLightOn           = myEvent.EventHandler()
+        self.OrientationLightWhenApproached = myEvent.EventHandler()
+        self.ToggleOdourExtraction        = myEvent.EventHandler()
+        self.OdourExtractionRunOn          = myEvent.EventHandler()
+        self.Stop                         = myEvent.EventHandler()
         self.TriggerFlushManually         = myEvent.EventHandler()
         self.PrepareDescaling             = myEvent.EventHandler()
         self.ConfirmDescaling             = myEvent.EventHandler()
@@ -493,13 +498,13 @@ class NullMqttService:
         self.SetProfileSetting            = myEvent.EventHandler()
         self.SetCommonSetting             = myEvent.EventHandler()
 
-    async def start_async(self, loop, queue):
-        queue.put("initialized")
+    async def start_async(self, loop):
+        pass
 
     async def send_data_async(self, topic, value):
         pass
 
-    def stop(self):
+    async def stop(self):
         pass
 
 
@@ -565,7 +570,6 @@ class ServiceMode:
                  register_direct_mqtt_handlers: bool = True):
         self.client = None
         self._register_direct_mqtt_handlers = register_direct_mqtt_handlers
-        self.mqtt_initialized_wait_queue = Queue()
         self.device_state = {
             "is_user_sitting": None,
             "is_anal_shower_running": None,
@@ -644,18 +648,6 @@ class ServiceMode:
                 logger.info("MQTT disabled (no server configured in [MQTT] section)")
 
     async def run(self):
-        # 1. Initialize MQTT with wait queue (once)
-        await self.mqtt_service.start_async(asyncio.get_running_loop(), self.mqtt_initialized_wait_queue)
-        count = 50
-        while count > 0:
-            try:
-                self.mqtt_initialized_wait_queue.get(timeout=0.1)
-                break
-            except Empty:
-                pass
-            count -= 1
-            await asyncio.sleep(0.1)
-
         device_id = config.get("BLE", "device_id")
         try:
             interval = float(config.get("POLL", "interval"))
@@ -671,6 +663,18 @@ class ServiceMode:
             self.mqtt_service.ResetFilterCounter += self.on_reset_filter_counter_message
             self.mqtt_service.Connect += self.request_reconnect
 
+        # Register handlers before starting the MQTT thread (retained config
+        # can arrive immediately). Broker availability never gates BLE/REST.
+        try:
+            await self.mqtt_service.start_async(asyncio.get_running_loop())
+            await self._run_service(device_id, interval)
+        finally:
+            try:
+                await self._stop_esphome_log_streaming()
+            finally:
+                await self.mqtt_service.stop()
+
+    async def _run_service(self, device_id, interval):
         # Clear stale retained messages and publish initial status
         await self._clear_stale_retained_topics()
         await self._publish_esphome_proxy_status()
@@ -1000,9 +1004,6 @@ class ServiceMode:
                 if esphome_host:
                     await self._update_esphome_proxy_state(connected=False, error="No error", error_code="E0000")
 
-        # Recovery loop exited — stop log streaming and MQTT background thread
-        await self._stop_esphome_log_streaming()
-        self.mqtt_service.stop()
 
     async def _set_ble_status(self, status: str, device_name=None, device_address=None, error_msg=None, error_code=None, error_hint=None):
         self.device_state["ble_status"] = status

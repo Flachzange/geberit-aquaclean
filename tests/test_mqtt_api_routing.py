@@ -70,3 +70,32 @@ def test_api_mode_handlers_use_run_command_router():
     assert 'await self.run_command("toggle-lid")' in toggle_source
     assert 'await self.run_command("reset-filter-counter")' in reset_source
     assert "await self.do_connect()" in connect_source
+
+
+def test_disabled_mqtt_provides_all_registered_events():
+    null_init = _method("NullMqttService", "__init__")
+    available = {
+        node.targets[0].attr
+        for node in null_init.body
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Attribute)
+    }
+    required = {
+        node.target.attr
+        for name in ("ServiceMode", "ApiMode")
+        for node in ast.walk(_method(name, "run"))
+        if isinstance(node, ast.AugAssign)
+        and isinstance(node.target, ast.Attribute)
+        and isinstance(node.target.value, ast.Attribute)
+        and node.target.value.attr == "mqtt_service"
+    }
+    assert required <= available
+
+
+def test_mqtt_startup_no_longer_waits_for_broker():
+    source = _source(_method("ServiceMode", "run"))
+    assert "mqtt_initialized_wait_queue" not in source
+    assert "await self._run_service(device_id, interval)" in source
+    assert "await self.mqtt_service.stop()" in source
+    assert source.index("self.mqtt_service.Connect +=") < source.index(
+        "await self.mqtt_service.start_async"
+    )
