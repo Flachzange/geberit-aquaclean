@@ -85,9 +85,10 @@ shared connector (see debugging trap 8).
 
 ## MQTT reconnect
 
-`MqttService.on_disconnect` calls `self.reconnect()` via `asyncio.run_coroutine_threadsafe`.
-`reconnect()` calls `self.mqttc.reconnect()` and logs the result.
-
-**Latent bug (now fixed)**: previously `on_disconnect` called `asyncio.create_task(self.reconnect())` — but `reconnect()` was not defined, causing a silent `AttributeError`. paho's own network thread was reconnecting anyway (via `loop_start()`), masking the bug.
-
-Guard: only fires if `self.aquaclean_loop` is set and running.
+Paho owns the initial connection and subsequent reconnects through
+`connect_async()` and `loop_start()` (1–30 s exponential backoff).
+Do not add manual reconnect calls from `on_disconnect` or block BLE/REST
+initialization waiting for a broker. A successful CONNACK triggers subscriptions
+and schedules retained-state replay on the asyncio loop; all snapshot updates
+and replay run on that same loop. Retained actuation commands are not replayed.
+Shutdown signals the callback thread and disconnects/joins it off the asyncio loop.

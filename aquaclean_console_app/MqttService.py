@@ -4,7 +4,8 @@ import logging
 
 import paho.mqtt.client as mqtt_client
 # sudo apt install python3-paho-mqtt
-import inspect
+from concurrent.futures import TimeoutError as FutureTimeoutError
+import threading
 import time
 
 from aquaclean_console_app.myEvent import myEvent   
@@ -13,9 +14,11 @@ logger = logging.getLogger(__name__)
 
 class MqttService:
     def __init__(self, mqttConfig):
-        logger.trace(f"mqttConfig: {mqttConfig}")
         self.mqttConfig = mqttConfig
         self.aquaclean_loop = None
+        self._stopping = threading.Event()
+        # Only the application loop owns this latest-value-per-topic snapshot.
+        self._retained_state = {}
         logger.trace(f"self.mqttConfig['topic']: {self.mqttConfig['topic']}")
 
         self.mqttc = mqtt_client.Client(mqtt_client.CallbackAPIVersion.VERSION2, self.mqttConfig['client'] + str(int(time.time())))
@@ -56,76 +59,57 @@ class MqttService:
         self.SetCommonSetting        = myEvent.EventHandler()
 
 
-    async def start_async(self, aquaclean_loop, mqtt_initialized_wait_queue):
-        self.aquaclean_loop              = aquaclean_loop
-        self.mqtt_initialized_wait_queue = mqtt_initialized_wait_queue
-        self.mqttc.on_connect            = self.on_connect
-        self.mqttc.on_message            = self.on_message
-        self.mqttc.on_subscribe          = self.on_subscribe
-        self.mqttc.on_unsubscribe        = self.on_unsubscribe
-        self.mqttc.on_publish            = self.on_publish
-
-        self.mqttc.user_data_set([])
-        # self.mqttc.username_pw_set(username, password)
-        # config.get("MQTT", "user", fallback=None)
-        
-        logger.trace(f"type(self.mqttConfig): {type(self.mqttConfig)}" )
-        logger.trace(f"self.mqttConfig: {self.mqttConfig}" )
-        logger.trace(f"self.mqttConfig.__dir__: {self.mqttConfig.__dir__}" )
-
-        logger.trace(f"getattr(self.mqttConfig, 'client', None): {getattr(self.mqttConfig, 'client', None)}" )
-        logger.trace(f"getattr(self.mqttConfig, 'Server', None): {getattr(self.mqttConfig, 'server', None)}" )
-        logger.trace(f"getattr(self.mqttConfig, 'port', None): {getattr(self.mqttConfig, 'port', None)}" )
-        logger.trace(f"getattr(self.mqttConfig, 'Password', None): {getattr(self.mqttConfig, 'Password', None)}" )
-
-        logger.trace(f"self.mqttConfig.get('server', None)): {self.mqttConfig.get('server', None)}" ) # keys are in lower case !!
-        logger.trace(f"self.mqttConfig.get('password', None)): {self.mqttConfig.get('password', None)}" )
-        
-        
-
-        self.mqttc.username_pw_set(self.mqttConfig.get('username', None), self.mqttConfig.get('password', None))
-
-        logger.trace(f"self.aquaclean_loop: {self.aquaclean_loop}")
-
+    async def start_async(self, aquaclean_loop):
+        self.aquaclean_loop = aquaclean_loop
+        self.mqttc.on_connect = self.on_connect
+        self.mqttc.on_connect_fail = self.on_connect_fail
+        self.mqttc.on_disconnect = self.on_disconnect
+        self.mqttc.on_message = self.on_message
+        self.mqttc.on_subscribe = self.on_subscribe
+        self.mqttc.on_unsubscribe = self.on_unsubscribe
+        self.mqttc.on_publish = self.on_publish
+        self.mqttc.username_pw_set(
+            self.mqttConfig.get("username"), self.mqttConfig.get("password")
+        )
         try:
-            self.mqttc.connect(self.mqttConfig['server'], int(self.mqttConfig['port']), 60)
-            self.mqttc.loop_start()
-        except Exception as ex:
-            logging.error(f"### CONNECTING FAILED ### {ex}")
+            self.mqttc.reconnect_delay_set(min_delay=1, max_delay=30)
+            self.mqttc.connect_async(
+                self.mqttConfig["server"], int(self.mqttConfig["port"]), 60
+            )
+            # Paho owns all connection attempts, including the very first one.
+            result = self.mqttc.loop_start()
+            if result != mqtt_client.MQTT_ERR_SUCCESS:
+                logger.error("MQTT network loop could not start: %s", result)
+        except Exception:
+            logger.exception("MQTT initialization failed")
+
+    def on_connect_fail(self, client, userdata):
+        if not self._stopping.is_set():
+            logger.warning("MQTT connection attempt failed; retrying")
 
     def on_subscribe(self, client, userdata, mid, reason_code_list, properties):
-        # Since we subscribed only for a single channel, reason_code_list contains
-        # a single entry
-        if reason_code_list[0].is_failure:
-            logger.info("Broker rejected you subscription: {reason_code_list[0]}")
-        else:
-            logger.info(f"Broker granted the following QoS: {reason_code_list[0].value}")
-            logger.trace("subscription properties: %s", properties)
-            logger.trace("self.mqtt_initialized_wait_queue.put('on_subscribe without errors')")
-            self.mqtt_initialized_wait_queue.put("on_subscribe without errors")
+        for reason_code in reason_code_list:
+            if reason_code.is_failure:
+                logger.warning("Broker rejected MQTT subscription: %s", reason_code)
+            else:
+                logger.debug("Broker granted MQTT subscription QoS: %s", reason_code.value)
 
     def on_unsubscribe(self, client, userdata, mid, reason_code_list, properties):
-        # Be careful, the reason_code_list is only present in MQTTv5.
-        # In MQTTv3 it will always be empty
-        if len(reason_code_list) == 0 or not reason_code_list[0].is_failure:
-            print("unsubscribe succeeded (if SUBACK is received in MQTTv3 it success)")
-        else:
-            logger.info(f"Broker replied with failure: {reason_code_list[0]}")
-        client.disconnect()
+        for reason_code in reason_code_list:
+            if reason_code.is_failure:
+                logger.warning("Broker rejected MQTT unsubscribe: %s", reason_code)
 
-    def on_disconnect(self, client, userdata, rc):
-        logger.info("### DISCONNECTED ###")
-        if self.aquaclean_loop and self.aquaclean_loop.is_running():
-            asyncio.run_coroutine_threadsafe(self.reconnect(), self.aquaclean_loop)
-
-    async def reconnect(self):
-        try:
-            self.mqttc.reconnect()
-            logger.info("MQTT reconnected")
-        except Exception as e:
-            logger.warning(f"MQTT reconnect failed: {e}")
+    def on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
+        if not self._stopping.is_set():
+            logger.warning("MQTT disconnected (%s); retrying", reason_code)
+        # Paho's network loop reconnects automatically.
 
     def on_connect(self, client, userdata, flags, reason_code, properties):
+        if self._stopping.is_set():
+            return
+        if reason_code.is_failure:
+            logger.warning("MQTT connection rejected: %s", reason_code)
+            return
         logger.trace("mqtt, on_connect, reason_code: %s", reason_code)
         logger.trace("mqtt, on_connect, flags: %s", flags)
         logger.trace("mqtt, on_connect, userdata: %s", userdata)
@@ -165,9 +149,30 @@ class MqttService:
         self.mqttc.subscribe(f"{self.mqttConfig['topic']}/peripheralDevice/control/resetFilterCounter")
         self.mqttc.subscribe(f"{self.mqttConfig['topic']}/peripheralDevice/config/profileSetting")
         self.mqttc.subscribe(f"{self.mqttConfig['topic']}/peripheralDevice/config/commonSetting")
-        logger.info("### SUBSCRIBED ###")
+        logger.info("MQTT subscriptions requested")
+        # Serialize replay with regular publications on the application loop,
+        # so an older snapshot cannot overwrite a newer value.
+        if self.aquaclean_loop and not self.aquaclean_loop.is_closed():
+            try:
+                self.aquaclean_loop.call_soon_threadsafe(self._republish_state)
+            except RuntimeError:
+                if not self._stopping.is_set():
+                    logger.warning("MQTT state replay could not be scheduled")
 
     def on_message(self, client, userdata, msg):
+        if self._stopping.is_set():
+            return
+        # A retained action delivered on (re)subscription must not actuate
+        # the device. Retained runtime configuration remains supported.
+        action_prefix = self.mqttConfig["topic"] + "/"
+        if msg.retain and msg.topic.startswith(action_prefix):
+            suffix = msg.topic[len(action_prefix):]
+            if "/control/" in suffix or suffix in (
+                "peripheralDevice/config/profileSetting",
+                "peripheralDevice/config/commonSetting",
+            ):
+                logger.warning("Ignoring retained MQTT action: %s", msg.topic)
+                return
         logger.info("### RECEIVED APPLICATION MESSAGE ###")
         logger.trace(f"+ Topic = {msg.topic}")
         logger.trace(f"+ Payload = {msg.payload.decode()}")
@@ -246,7 +251,7 @@ class MqttService:
         """Fire an event handler on the asyncio loop (shared pattern for all control messages)."""
         for handler in event_handler.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_toggleLidPositionMessage(self):
         logger.trace("in handle_toggleLidPositionMessage")
@@ -254,145 +259,145 @@ class MqttService:
         for handler in self.ToggleLidPosition.get_handlers():
             # https://stackoverflow.com/questions/57329801/python-asyncio-runtimeerror-non-thread-safe-operation-invoked-on-an-event-loop
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_connect_message(self):
         logger.trace("in handle_connect_message")
         for handler in self.Connect.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_toggle_anal_message(self):
         logger.trace("in handle_toggle_anal_message")
         for handler in self.ToggleAnal.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_toggle_dryer_message(self):
         logger.trace("in handle_toggle_dryer_message")
         for handler in self.ToggleDryer.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_toggle_lady_shower_message(self):
         logger.trace("in handle_toggle_lady_shower_message")
         for handler in self.ToggleLadyShower.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_toggle_orientation_light_message(self):
         logger.trace("in handle_toggle_orientation_light_message")
         for handler in self.ToggleOrientationLight.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_trigger_flush_manually_message(self):
         logger.trace("in handle_trigger_flush_manually_message")
         for handler in self.TriggerFlushManually.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_prepare_descaling_message(self):
         logger.trace("in handle_prepare_descaling_message")
         for handler in self.PrepareDescaling.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_confirm_descaling_message(self):
         logger.trace("in handle_confirm_descaling_message")
         for handler in self.ConfirmDescaling.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_cancel_descaling_message(self):
         logger.trace("in handle_cancel_descaling_message")
         for handler in self.CancelDescaling.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_postpone_descaling_message(self):
         logger.trace("in handle_postpone_descaling_message")
         for handler in self.PostponeDescaling.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_start_cleaning_device_message(self):
         logger.trace("in handle_start_cleaning_device_message")
         for handler in self.StartCleaningDevice.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_execute_next_cleaning_step_message(self):
         logger.trace("in handle_execute_next_cleaning_step_message")
         for handler in self.ExecuteNextCleaningStep.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_start_lid_position_calibration_message(self):
         logger.trace("in handle_start_lid_position_calibration_message")
         for handler in self.StartLidPositionCalibration.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_lid_position_offset_save_message(self):
         logger.trace("in handle_lid_position_offset_save_message")
         for handler in self.LidPositionOffsetSave.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_lid_position_offset_increment_message(self):
         logger.trace("in handle_lid_position_offset_increment_message")
         for handler in self.LidPositionOffsetIncrement.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_lid_position_offset_decrement_message(self):
         logger.trace("in handle_lid_position_offset_decrement_message")
         for handler in self.LidPositionOffsetDecrement.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_disconnect_message(self):
         logger.trace("in handle_disconnect_message")
         for handler in self.Disconnect.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_set_ble_connection_message(self, value: str):
         logger.trace(f"in handle_set_ble_connection_message: {value!r}")
         for handler in self.SetBleConnection.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(value), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_set_esphome_api_connection_message(self, value: str):
         logger.trace(f"in handle_set_esphome_api_connection_message: {value!r}")
         for handler in self.SetEsphomeApiConnection.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(value), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_esp32_connect_message(self):
         logger.trace("in handle_esp32_connect_message")
         for handler in self.ConnectESP32.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_esp32_disconnect_message(self):
         logger.trace("in handle_esp32_disconnect_message")
         for handler in self.DisconnectESP32.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_esp32_restart_message(self):
         logger.trace("in handle_esp32_restart_message")
         for handler in self.RestartESP32.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_reset_filter_counter_message(self):
         logger.trace("in handle_reset_filter_counter_message")
         for handler in self.ResetFilterCounter.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_set_profile_setting_message(self, payload: str):
         """Payload: JSON {"setting_id": <int>, "value": <int>}"""
@@ -407,7 +412,7 @@ class MqttService:
             return
         for handler in self.SetProfileSetting.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(setting_id, value), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_set_common_setting_message(self, payload: str):
         """Payload: JSON {"setting_id": <int>, "value": <int>}"""
@@ -422,7 +427,7 @@ class MqttService:
             return
         for handler in self.SetCommonSetting.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(setting_id, value), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
     def handle_set_poll_interval_message(self, value: str):
         logger.trace(f"in handle_set_poll_interval_message: {value!r}")
@@ -433,26 +438,61 @@ class MqttService:
             return
         for handler in self.SetPollInterval.get_handlers():
             future = asyncio.run_coroutine_threadsafe(handler(interval), self.aquaclean_loop)
-            _ = future.result()
+            self._wait_for_handler(future)
 
 
-    def stop(self):
-        """Stop the MQTT network loop and disconnect from the broker."""
+    def _wait_for_handler(self, future):
+        """Preserve command ordering without blocking MQTT shutdown."""
+        while not self._stopping.is_set():
+            try:
+                future.result(timeout=0.2)
+                return
+            except FutureTimeoutError:
+                if future.done():
+                    # The handler itself raised TimeoutError.
+                    logger.warning("MQTT command timed out")
+                    return
+            except Exception:
+                logger.exception("MQTT command handler failed")
+                return
+        future.cancel()
+
+    async def stop(self):
+        """Disconnect and join the network thread off the application loop."""
+        self._stopping.set()
+        await asyncio.to_thread(self._stop_network)
+
+    def _stop_network(self):
         try:
-            self.mqttc.loop_stop()
             self.mqttc.disconnect()
-        except Exception as ex:
-            logger.debug(f"MQTT stop: {ex}")
+        finally:
+            self.mqttc.loop_stop()
         logger.info("### MQTT STOPPED ###")
 
-    async def send_data_async(self, topic, value):
-        logger.trace("send_data_async...")
-        logger.trace(f"topic: {topic}, value: {value}")
-
+    def _publish_retained(self, topic, value):
+        if self._stopping.is_set() or not self.mqttc.is_connected():
+            return
         try:
-            self.mqttc.publish( topic, value, retain=True)
-        except Exception as ex:
-            logging.error(f"### SENDING DATA FAILED ### {ex}")
+            result = self.mqttc.publish(topic, value, retain=True)
+            if result.rc != mqtt_client.MQTT_ERR_SUCCESS:
+                logger.debug("MQTT publish failed for %s: %s", topic, result.rc)
+        except Exception:
+            logger.exception("MQTT publish failed for %s", topic)
+
+    def _republish_state(self):
+        if self._stopping.is_set() or not self.mqttc.is_connected():
+            return
+        for topic, value in self._retained_state.items():
+            self._publish_retained(topic, value)
+        logger.info("MQTT retained state replay requested (%d topics)", len(self._retained_state))
+
+    async def send_data_async(self, topic, value):
+        # All callers publish retained state/discovery (not commands). Keep
+        # only the latest value per topic, including empty retained deletions.
+        if self._stopping.is_set():
+            return
+        self._retained_state[topic] = value
+        self._publish_retained(topic, value)
 
     def on_publish(self, client, userdata, mid, reason_code, properties):
         # reason_code and properties will only be present in MQTTv5. It's always unset in MQTTv3

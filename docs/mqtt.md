@@ -6,6 +6,25 @@ All topics are prefixed with the value of `[MQTT] topic` in `config.ini` (defaul
 
 ---
 
+## Connection and recovery
+
+The MQTT broker does not need to be running when the bridge starts. MQTT uses
+Paho's background network loop to retry initial connections and reconnect after
+broker or network outages, with an exponential backoff from 1 to 30 seconds
+and no overall retry limit. BLE polling and the REST API continue independently.
+
+After a successful connection the bridge subscribes again and republishes the
+latest retained value it has produced for each outgoing topic (including
+discovery and startup-only information). Intermediate offline values are not
+queued. Retained action messages on control topics and profile/common setting
+write topics are ignored on subscription; retained runtime configuration
+(`bleConnection`, `pollInterval`, `apiConnection`) remains supported.
+
+If MQTT is unavailable, check the configured broker address, port, credentials
+and network connectivity. The REST `/version` endpoint only indicates HTTP
+availability, not MQTT connectivity. No container restart or startup delay
+is required when the broker becomes available again.
+
 ## Published topics (outgoing)
 
 The application publishes to these topics.  All messages are published with `retain=True`.
