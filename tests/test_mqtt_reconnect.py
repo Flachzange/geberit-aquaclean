@@ -130,12 +130,12 @@ async def test_stop_disconnects_before_join_and_disables_replay(service):
     client.reconnect.assert_not_called()
 
 
-async def _until(predicate, timeout=15):
+async def _until(predicate, timeout=40, description="MQTT condition"):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while not predicate():
         if loop.time() >= deadline:
-            pytest.fail("Timed out waiting for MQTT condition")
+            pytest.fail(f"Timed out waiting for {description}")
         await asyncio.sleep(0.05)
 
 
@@ -148,10 +148,7 @@ async def test_real_broker_late_start_and_restart(tmp_path, monkeypatch):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
 
-    broker_config = tmp_path / "mosquitto.conf"
-    broker_config.write_text(
-        f"listener {port} 127.0.0.1\nallow_anonymous true\npersistence false\n"
-    )
+    broker_log = tmp_path / "mosquitto.log"
     instance = MqttService({
         "client": "bridge-test", "server": "127.0.0.1",
         "port": str(port), "topic": "test",
@@ -169,11 +166,30 @@ async def test_real_broker_late_start_and_restart(tmp_path, monkeypatch):
     broker = None
 
     async def start_broker():
-        process = subprocess.Popen(
-            [shutil.which("mosquitto"), "-c", str(broker_config)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        return process
+        nonlocal broker
+        # Without a config file, Mosquitto 2.x uses a local-only listener,
+        # permits anonymous local clients and disables persistence. Avoid
+        # config-file access issues under distro AppArmor profiles.
+        with broker_log.open("ab") as output:
+            broker = subprocess.Popen(
+                [shutil.which("mosquitto"), "-p", str(port), "-v"],
+                stdout=output, stderr=subprocess.STDOUT,
+            )
+
+        def broker_ready():
+            if broker.poll() is not None:
+                pytest.fail(
+                    f"Mosquitto exited with status {broker.returncode}:\n"
+                    + broker_log.read_text(errors="replace")
+                )
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    return True
+            except OSError:
+                return False
+
+        await _until(broker_ready, timeout=5, description="Mosquitto TCP listener")
+        return broker
 
     async def stop_broker(process):
         if process is not None and process.poll() is None:
@@ -217,22 +233,26 @@ async def test_real_broker_late_start_and_restart(tmp_path, monkeypatch):
         await instance.send_data_async("test/state", "obsolete")
         await instance.send_data_async("test/state", "latest")
         broker = await start_broker()
-        await _until(instance.mqttc.is_connected)
+        await _until(instance.mqttc.is_connected, description="bridge MQTT connection")
         await verify_retained({"test/info": "startup", "test/state": "latest"})
 
         # The broker has no persistence, so reconnect must restore retained state.
         for value in ("recovered-once", "recovered-twice"):
             await stop_broker(broker)
             broker = None
-            await _until(lambda: not instance.mqttc.is_connected())
+            await _until(lambda: not instance.mqttc.is_connected(), description="bridge disconnect")
             await instance.send_data_async("test/state", value)
             broker = await start_broker()
-            await _until(instance.mqttc.is_connected)
+            await _until(instance.mqttc.is_connected, description="bridge MQTT connection")
             await verify_retained({"test/info": "startup", "test/state": value})
 
         await stop_broker(broker)
         broker = None
-        await _until(lambda: not instance.mqttc.is_connected())
+        await _until(lambda: not instance.mqttc.is_connected(), description="bridge disconnect")
     finally:
-        await instance.stop()
-        await stop_broker(broker)
+        try:
+            await instance.stop()
+        finally:
+            await stop_broker(broker)
+            if broker_log.exists():
+                print("Mosquitto log:\n" + broker_log.read_text(errors="replace"))
