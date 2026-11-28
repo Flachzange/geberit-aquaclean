@@ -250,6 +250,8 @@ class MqttService:
     def _handle_event(self, event_handler):
         """Fire an event handler on the asyncio loop (shared pattern for all control messages)."""
         for handler in event_handler.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
@@ -258,144 +260,192 @@ class MqttService:
 
         for handler in self.ToggleLidPosition.get_handlers():
             # https://stackoverflow.com/questions/57329801/python-asyncio-runtimeerror-non-thread-safe-operation-invoked-on-an-event-loop
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_connect_message(self):
         logger.trace("in handle_connect_message")
         for handler in self.Connect.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_toggle_anal_message(self):
         logger.trace("in handle_toggle_anal_message")
         for handler in self.ToggleAnal.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_toggle_dryer_message(self):
         logger.trace("in handle_toggle_dryer_message")
         for handler in self.ToggleDryer.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_toggle_lady_shower_message(self):
         logger.trace("in handle_toggle_lady_shower_message")
         for handler in self.ToggleLadyShower.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_toggle_orientation_light_message(self):
         logger.trace("in handle_toggle_orientation_light_message")
         for handler in self.ToggleOrientationLight.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_trigger_flush_manually_message(self):
         logger.trace("in handle_trigger_flush_manually_message")
         for handler in self.TriggerFlushManually.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_prepare_descaling_message(self):
         logger.trace("in handle_prepare_descaling_message")
         for handler in self.PrepareDescaling.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_confirm_descaling_message(self):
         logger.trace("in handle_confirm_descaling_message")
         for handler in self.ConfirmDescaling.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_cancel_descaling_message(self):
         logger.trace("in handle_cancel_descaling_message")
         for handler in self.CancelDescaling.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_postpone_descaling_message(self):
         logger.trace("in handle_postpone_descaling_message")
         for handler in self.PostponeDescaling.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_start_cleaning_device_message(self):
         logger.trace("in handle_start_cleaning_device_message")
         for handler in self.StartCleaningDevice.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_execute_next_cleaning_step_message(self):
         logger.trace("in handle_execute_next_cleaning_step_message")
         for handler in self.ExecuteNextCleaningStep.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_start_lid_position_calibration_message(self):
         logger.trace("in handle_start_lid_position_calibration_message")
         for handler in self.StartLidPositionCalibration.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_lid_position_offset_save_message(self):
         logger.trace("in handle_lid_position_offset_save_message")
         for handler in self.LidPositionOffsetSave.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_lid_position_offset_increment_message(self):
         logger.trace("in handle_lid_position_offset_increment_message")
         for handler in self.LidPositionOffsetIncrement.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_lid_position_offset_decrement_message(self):
         logger.trace("in handle_lid_position_offset_decrement_message")
         for handler in self.LidPositionOffsetDecrement.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_disconnect_message(self):
         logger.trace("in handle_disconnect_message")
         for handler in self.Disconnect.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_set_ble_connection_message(self, value: str):
         logger.trace(f"in handle_set_ble_connection_message: {value!r}")
         for handler in self.SetBleConnection.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(value), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_set_esphome_api_connection_message(self, value: str):
         logger.trace(f"in handle_set_esphome_api_connection_message: {value!r}")
         for handler in self.SetEsphomeApiConnection.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(value), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_esp32_connect_message(self):
         logger.trace("in handle_esp32_connect_message")
         for handler in self.ConnectESP32.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_esp32_disconnect_message(self):
         logger.trace("in handle_esp32_disconnect_message")
         for handler in self.DisconnectESP32.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_esp32_restart_message(self):
         logger.trace("in handle_esp32_restart_message")
         for handler in self.RestartESP32.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
     def handle_reset_filter_counter_message(self):
         logger.trace("in handle_reset_filter_counter_message")
         for handler in self.ResetFilterCounter.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(), self.aquaclean_loop)
             self._wait_for_handler(future)
 
@@ -411,6 +461,8 @@ class MqttService:
             logger.warning(f"Invalid profile setting MQTT payload {payload!r}: {e}")
             return
         for handler in self.SetProfileSetting.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(setting_id, value), self.aquaclean_loop)
             self._wait_for_handler(future)
 
@@ -426,6 +478,8 @@ class MqttService:
             logger.warning(f"Invalid common setting MQTT payload {payload!r}: {e}")
             return
         for handler in self.SetCommonSetting.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(setting_id, value), self.aquaclean_loop)
             self._wait_for_handler(future)
 
@@ -437,6 +491,8 @@ class MqttService:
             logger.warning(f"Invalid poll interval from MQTT: {value!r}")
             return
         for handler in self.SetPollInterval.get_handlers():
+            if self._stopping.is_set():
+                return
             future = asyncio.run_coroutine_threadsafe(handler(interval), self.aquaclean_loop)
             self._wait_for_handler(future)
 
@@ -465,6 +521,8 @@ class MqttService:
     def _stop_network(self):
         try:
             self.mqttc.disconnect()
+        except Exception:
+            logger.exception("MQTT disconnect failed during shutdown")
         finally:
             self.mqttc.loop_stop()
         logger.info("### MQTT STOPPED ###")

@@ -470,6 +470,12 @@ class NullMqttService:
         self.ToggleLadyShower             = myEvent.EventHandler()
         self.ToggleDryer                  = myEvent.EventHandler()
         self.ToggleOrientationLight       = myEvent.EventHandler()
+        self.OrientationLightOff          = myEvent.EventHandler()
+        self.OrientationLightOn           = myEvent.EventHandler()
+        self.OrientationLightWhenApproached = myEvent.EventHandler()
+        self.ToggleOdourExtraction        = myEvent.EventHandler()
+        self.OdourExtractionRunOn          = myEvent.EventHandler()
+        self.Stop                         = myEvent.EventHandler()
         self.TriggerFlushManually         = myEvent.EventHandler()
         self.PrepareDescaling             = myEvent.EventHandler()
         self.ConfirmDescaling             = myEvent.EventHandler()
@@ -661,14 +667,14 @@ class ServiceMode:
         # can arrive immediately). Broker availability never gates BLE/REST.
         try:
             await self.mqtt_service.start_async(asyncio.get_running_loop())
-            await self._run_service(device_id)
+            await self._run_service(device_id, interval)
         finally:
             try:
                 await self._stop_esphome_log_streaming()
             finally:
                 await self.mqtt_service.stop()
 
-    async def _run_service(self, device_id):
+    async def _run_service(self, device_id, interval):
         # Clear stale retained messages and publish initial status
         await self._clear_stale_retained_topics()
         await self._publish_esphome_proxy_status()

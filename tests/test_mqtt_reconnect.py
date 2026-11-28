@@ -1,5 +1,8 @@
 import asyncio
 import logging
+import shutil
+import socket
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -125,3 +128,111 @@ async def test_stop_disconnects_before_join_and_disables_replay(service):
     client.subscribe.assert_not_called()
     client.publish.assert_not_called()
     client.reconnect.assert_not_called()
+
+
+async def _until(predicate, timeout=15):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() >= deadline:
+            pytest.fail("Timed out waiting for MQTT condition")
+        await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("mosquitto") is None, reason="requires mosquitto")
+async def test_real_broker_late_start_and_restart(tmp_path, monkeypatch):
+    """Exercise real Paho networking without BLE hardware or FHEM."""
+    monkeypatch.setattr(logging.Logger, "trace", logging.Logger.debug, raising=False)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    broker_config = tmp_path / "mosquitto.conf"
+    broker_config.write_text(
+        f"listener {port} 127.0.0.1\nallow_anonymous true\npersistence false\n"
+    )
+    instance = MqttService({
+        "client": "bridge-test", "server": "127.0.0.1",
+        "port": str(port), "topic": "test",
+    })
+    connection_failed = asyncio.Event()
+    original_on_connect_fail = instance.on_connect_fail
+    loop = asyncio.get_running_loop()
+
+    def on_connect_fail(client, userdata):
+        original_on_connect_fail(client, userdata)
+        loop.call_soon_threadsafe(connection_failed.set)
+
+    instance.on_connect_fail = on_connect_fail
+    instance.handle_toggleLidPositionMessage = Mock()
+    broker = None
+
+    async def start_broker():
+        process = subprocess.Popen(
+            [shutil.which("mosquitto"), "-c", str(broker_config)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return process
+
+    async def stop_broker(process):
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                await asyncio.to_thread(process.wait, 5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                await asyncio.to_thread(process.wait, 5)
+
+    async def verify_retained(expected):
+        received = {}
+        observer = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        def on_connect(client, userdata, flags, reason_code, properties):
+            if not reason_code.is_failure:
+                client.subscribe("test/#")
+
+        def on_message(client, userdata, message):
+            loop.call_soon_threadsafe(
+                received.__setitem__, message.topic, message.payload.decode()
+            )
+
+        observer.on_connect = on_connect
+        observer.on_message = on_message
+        observer.connect_async("127.0.0.1", port, 60)
+        observer.loop_start()
+        try:
+            await _until(lambda: all(received.get(k) == v for k, v in expected.items()))
+            observer.publish("test/peripheralDevice/control/toggleLidPosition", "1")
+            await _until(lambda: instance.handle_toggleLidPositionMessage.called)
+            instance.handle_toggleLidPositionMessage.reset_mock()
+        finally:
+            observer.disconnect()
+            await asyncio.to_thread(observer.loop_stop)
+
+    try:
+        await instance.start_async(loop)
+        # The actual network thread must attempt a connection while no broker exists.
+        await asyncio.wait_for(connection_failed.wait(), timeout=10)
+        await instance.send_data_async("test/info", "startup")
+        await instance.send_data_async("test/state", "obsolete")
+        await instance.send_data_async("test/state", "latest")
+        broker = await start_broker()
+        await _until(instance.mqttc.is_connected)
+        await verify_retained({"test/info": "startup", "test/state": "latest"})
+
+        # The broker has no persistence, so reconnect must restore retained state.
+        for value in ("recovered-once", "recovered-twice"):
+            await stop_broker(broker)
+            broker = None
+            await _until(lambda: not instance.mqttc.is_connected())
+            await instance.send_data_async("test/state", value)
+            broker = await start_broker()
+            await _until(instance.mqttc.is_connected)
+            await verify_retained({"test/info": "startup", "test/state": value})
+
+        await stop_broker(broker)
+        broker = None
+        await _until(lambda: not instance.mqttc.is_connected())
+    finally:
+        await instance.stop()
+        await stop_broker(broker)
