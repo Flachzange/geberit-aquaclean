@@ -730,7 +730,6 @@ class ServiceMode:
             self.client.DeviceIdentification += self.on_device_identification
             bluetooth_connector.connection_status_changed_handlers += self.on_connection_status_changed
 
-            await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.clear_error())
             await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/connected", f"Connecting to {device_id} ...")
             await self._set_ble_status("connecting", device_address=device_id)
 
@@ -921,7 +920,7 @@ class ServiceMode:
                 )
             except BLEPeripheralTimeoutError as e:
                 logger.warning("BLE Timeout — initiating recovery protocol.")
-                await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0003, str(e)))
+                await self.mqtt_service.send_poll_error(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0003, str(e)))
                 try:
                     await self.client.disconnect()
                 except Exception:
@@ -949,7 +948,7 @@ class ServiceMode:
                     "3) Restart the ESP32."
                 )
                 logger.warning(msg)
-                await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0002, msg))
+                await self.mqtt_service.send_poll_error(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0002, msg))
                 await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/connected", str(False))
                 await self._set_ble_status("error", error_msg=msg, error_code=E0002.code, error_hint=E0002.hint)
                 await self._update_esphome_proxy_state(connected=False, error=str(e), error_code=E0002.code, error_hint=E0002.hint)
@@ -967,7 +966,7 @@ class ServiceMode:
                     "3) Restart the host machine."
                 )
                 logger.warning(msg)
-                await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0003, msg))
+                await self.mqtt_service.send_poll_error(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0003, msg))
                 await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/connected", str(False))
                 await self._set_ble_status("error", error_msg=msg, error_code=E0003.code, error_hint=E0003.hint.replace("<BT-ADDRESS>", device_id))
                 try:
@@ -986,7 +985,7 @@ class ServiceMode:
                     "3) Restart the host machine."
                 )
                 logger.warning(msg)
-                await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0003, msg))
+                await self.mqtt_service.send_poll_error(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0003, msg))
                 await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/connected", str(False))
                 await self._set_ble_status("error", error_msg=msg, error_code=E0003.code, error_hint=E0003.hint.replace("<BT-ADDRESS>", device_id))
                 try:
@@ -1008,7 +1007,7 @@ class ServiceMode:
                 await self._set_ble_status("disconnected")
                 # Update ESP32 proxy disconnected state
                 if esphome_host:
-                    await self._update_esphome_proxy_state(connected=False, error="No error", error_code="E0000")
+                    await self._update_esphome_proxy_state(connected=False)
 
 
     async def _set_ble_status(self, status: str, device_name=None, device_address=None, error_msg=None, error_code=None, error_hint=None):
@@ -1061,6 +1060,7 @@ class ServiceMode:
 
     async def _on_poll_done(self, millis: int):
         self.device_state["last_poll_ms"] = millis
+        await self.mqtt_service.clear_poll_error()
         # Capture connect times before resetting (non-zero only on first poll after reconnect)
         _ble_ms         = self.device_state.get("last_ble_ms")
         _esphome_api_ms = self.device_state.get("last_esphome_api_ms")
@@ -1295,8 +1295,7 @@ class ServiceMode:
 
         Topics cleared:
         - centralDevice/error: clear any error from the previous session so the
-          UI shows a clean state immediately (also cleared before each BLE connect
-          in persistent mode, but NOT in on-demand mode).
+          UI starts with a clean state. Reconnect attempts never clear a poll fault.
         - centralDevice/connected/centralDevice/error: dead topic left over from
           a bug where the error topic was accidentally nested under connected/.
           The broker retains the last message; nothing ever publishes here again.

@@ -59,3 +59,22 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         await mqtt.clear_poll_error()
         self.assertEqual(mqtt._retained_state, {
             topic: "another error", "test/esphomeProxy/error": "offline"})
+
+    async def test_persistent_poll_completion_clears_published_error(self):
+        import ast
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        tree = ast.parse((Path(__file__).parents[1] / "aquaclean_console_app/main.py").read_text())
+        methods = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)}
+        self.assertNotIn("ErrorManager.clear_error()", ast.unparse(methods["_run_service"]))
+        ns = {"esphome_host": None}
+        exec(compile(ast.Module([methods["_on_poll_done"]], []), "main.py", "exec"), ns)
+        mqtt = mqtt_service()
+        topic = "test/centralDevice/error"
+        service = SimpleNamespace(device_state={}, mqtt_service=mqtt, client=Mock(),
+                                  maintenance=AsyncMock(), record_poll_stats=None, on_state_updated=None)
+        await mqtt.send_poll_error(topic, ErrorManager.to_json(E0003))
+        await ns["_on_poll_done"](service, 30)
+        self.assertEqual(json.loads(mqtt._retained_state[topic])["code"], "E0000")

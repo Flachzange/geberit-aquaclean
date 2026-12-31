@@ -34,7 +34,7 @@ The application publishes to these topics.  All messages are published with `ret
 | Topic | Values | Description |
 |-------|--------|-------------|
 | `{prefix}/centralDevice/connected` | `Connecting to <addr> ...` → `True` → `False` | BLE connection lifecycle |
-| `{prefix}/centralDevice/error` | JSON (see below) | Last BLE error; cleared to `{"code":"E0000","message":"No error",...}` on each new connect attempt |
+| `{prefix}/centralDevice/error` | JSON (see below) | Active poll error. A complete successful poll clears a published alert with `E0000` |
 | `{prefix}/centralDevice/timings` | JSON | Connect timing breakdown: `{"connect_ms":N,"esphome_api_ms":N,"ble_ms":N}` |
 | `{prefix}/centralDevice/systemInfo` | JSON | App version, OS, libraries, BLE adapter details — published once on startup |
 | `{prefix}/centralDevice/performanceStats` | JSON | Per-mode timing statistics — published after every poll |
