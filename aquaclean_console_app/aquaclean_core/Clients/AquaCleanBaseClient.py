@@ -63,7 +63,6 @@ class _GetStoredProfileCall53:
 # DryerTemperature=8, OdourExtraction=0, DryerState=9, DryerSprayIntensity=13
 _IPHONE_PROFILE_SETTING_IDS = [2, 1, 3, 4, 6, 7, 5, 8, 0, 9, 13]
 
-from threading import Lock
 import re
 import pprint
 
@@ -85,7 +84,7 @@ class AquaCleanBaseClient:
         self.frame_factory = FrameFactory()
         self.frame_collector = frame_collector()
         self.message_service = MessageService()
-        self.lock = Lock()
+        self._request_lock = asyncio.Lock()
 
         self.context_lookup = {}
 
@@ -95,7 +94,6 @@ class AquaCleanBaseClient:
         self._transaction_event = asyncio.Event()
 
         self.message_context = None
-        self.call_count = 0
         self.profile_settings: dict = {}  # populated by subscribe_notifications_async()
 
         self._cleaner_task_str_re = re.compile(r"\S*site-packages/")
@@ -416,16 +414,12 @@ class AquaCleanBaseClient:
         logger.trace(f"in function {utils.currentClassName()}.{utils.currentFuncName()} called by {utils.currentClassName(1)}.{utils.currentFuncName(1)}")
         logger.debug(f"Sending {api_call.__class__.__name__}{'as FIRST+CONS' if send_as_first_cons else ''}")
 
-        while self.call_count > 0:
-            logger.trace(f"self.call_count: {self.call_count} > 0")
-            await asyncio.sleep(0.1)
-        
-        if self.call_count <= 0:
-            logger.trace(f"self.call_count: {self.call_count} <= 0")
+        # Request and response share one transaction event. Release ownership
+        # on every exit, including a failed WRITE_1 or a cancelled caller.
+        async with self._request_lock:
+            return await self._exchange(api_call, send_as_first_cons)
 
-        with self.lock:
-            self.call_count += 1
-
+    async def _exchange(self, api_call, send_as_first_cons):
         data = self.build_payload(api_call)
         logger.trace(f"After build_payload: data: {data.hex()}")
 
@@ -483,8 +477,6 @@ class AquaCleanBaseClient:
             await asyncio.wait_for(self._transaction_event.wait(), timeout=timeout_seconds)
             logger.trace(f"_transaction_event set — transaction complete")
         except asyncio.TimeoutError:
-            with self.lock:
-                self.call_count -= 1
             _name = self.bluetooth_le_connector.device_name
             _addr = self.bluetooth_le_connector.device_address
             _label = (
@@ -492,17 +484,11 @@ class AquaCleanBaseClient:
                 if _name and _name not in ("Unknown", "None")
                 else _addr
             )
-            error_msg = (
-                f"No response from BLE peripheral {_label}. "
-                f"Usually a restart of the BLE peripheral is required."
-            )
+            error_msg = f"No response from BLE peripheral {_label} within {timeout_seconds:g} seconds."
             logger.error(error_msg)
             raise BLEPeripheralTimeoutError(error_msg)
 
         logger.trace(f"nach await self.frame_service.send_frame_async(frame)")
-
-        with self.lock:
-            self.call_count -= 1
 
         return api_call
     

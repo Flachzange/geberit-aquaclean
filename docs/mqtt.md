@@ -130,7 +130,7 @@ Published on connect (when identification data is fetched).
 
 ### Descale statistics
 
-Published when descale statistics are fetched (on connect in persistent mode, or on demand via `/data/statistics-descale`).
+In both BLE modes the bridge reads filter status and descaling statistics in the first background session and refreshes each after 24 hours on the next scheduled poll. Failures keep the previous MQTT values and retry after 30 minutes on the next poll. No extra connection is opened. Paused polling delays refresh until polling resumes. Manual reads via `/data/filter-status` and `/data/statistics-descale` remain available. Filter fields under `{prefix}/peripheralDevice/information/filterStatus/` are `daysUntilFilterChange`, `lastFilterReset`, `filterResetCount` and `nextFilterChange`.
 
 | Topic | Example value | Description |
 |-------|---------------|-------------|
