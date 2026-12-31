@@ -440,7 +440,14 @@ class ErrorManager:
     @staticmethod
     def clear_error() -> str:
         """Return JSON for "no error" state (MQTT)."""
-        return ErrorManager.to_json(E0000, include_timestamp=False)
+        # Field-oriented subscribers ignore missing keys and JSON null.
+        return json.dumps(dict(code=E0000.code, message=E0000.message,
+                               hint="", timestamp="", doc_url=""))
+
+    @staticmethod
+    def firmware_mqtt_payload(result: dict) -> str:
+        """Keep REST/SSE null semantics, but explicitly clear retained MQTT errors."""
+        return json.dumps({**result, "error": result.get("error") or ""})
 
     @staticmethod
     def clear_error_sse() -> dict:

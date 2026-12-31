@@ -501,6 +501,12 @@ class NullMqttService:
     async def start_async(self, loop):
         pass
 
+    async def send_poll_error(self, topic, payload):
+        pass
+
+    async def clear_poll_error(self):
+        pass
+
     async def send_data_async(self, topic, value):
         pass
 
@@ -3032,6 +3038,8 @@ class ApiMode:
                     result = await self._on_demand(self._fetch_state, background_poll=True)
                     if result is None:
                         continue  # watchdog went offline while waiting for the BLE lock
+                # Skipped attempts return above. Only a complete poll is recovery.
+                await self.service.mqtt_service.clear_poll_error()
                 # Success — close circuit.
                 if _consecutive_poll_failures > 0:
                     logger.info(f"Poll recovered after {_consecutive_poll_failures} consecutive failure(s)")
@@ -3091,7 +3099,7 @@ class ApiMode:
                 _consecutive_poll_failures += 1
                 _consecutive_ble_failures += 1
                 logger.warning(f"On-demand poll: Geberit not found via ESP32 (failure #{_consecutive_poll_failures}): {e}")
-                await self.service.mqtt_service.send_data_async(
+                await self.service.mqtt_service.send_poll_error(
                     f"{topic}/centralDevice/error", ErrorManager.to_json(E0002, str(e)))
                 if _consecutive_poll_failures == _CIRCUIT_OPEN_THRESHOLD:
                     logger.warning(f"Circuit open after {_consecutive_poll_failures} failures — probing every {_CIRCUIT_OPEN_SLEEP}s")
@@ -3099,7 +3107,7 @@ class ApiMode:
                 _consecutive_poll_failures += 1
                 _consecutive_ble_failures = 0
                 logger.warning(f"On-demand poll: BLE error (failure #{_consecutive_poll_failures}): {e}")
-                await self.service.mqtt_service.send_data_async(
+                await self.service.mqtt_service.send_poll_error(
                     f"{topic}/centralDevice/error", ErrorManager.to_json(E0003, str(e)))
                 if _consecutive_poll_failures == _CIRCUIT_OPEN_THRESHOLD:
                     logger.warning(f"Circuit open after {_consecutive_poll_failures} failures — probing every {_CIRCUIT_OPEN_SLEEP}s")
@@ -3107,7 +3115,7 @@ class ApiMode:
                 _consecutive_poll_failures += 1
                 _consecutive_ble_failures = 0
                 logger.warning(f"On-demand poll: BLE connect timeout (failure #{_consecutive_poll_failures}): {e}")
-                await self.service.mqtt_service.send_data_async(
+                await self.service.mqtt_service.send_poll_error(
                     f"{topic}/centralDevice/error", ErrorManager.to_json(E0003, str(e)))
                 if _consecutive_poll_failures == _CIRCUIT_OPEN_THRESHOLD:
                     logger.warning(f"Circuit open after {_consecutive_poll_failures} failures — probing every {_CIRCUIT_OPEN_SLEEP}s")
@@ -3132,15 +3140,17 @@ class ApiMode:
                     pass
                 else:
                     temp_ec = ErrorCode(ec_code, ec_msg, "BLE", "ERROR", ec_hint)
-                    await self.service.mqtt_service.send_data_async(
-                        f"{topic}/centralDevice/error", ErrorManager.to_json(temp_ec))
+                    publish = (self.service.mqtt_service.send_poll_error
+                               if ec_code in ("E0002", "E0003", "E7002")
+                               else self.service.mqtt_service.send_data_async)
+                    await publish(f"{topic}/centralDevice/error", ErrorManager.to_json(temp_ec))
                 if _consecutive_poll_failures == _CIRCUIT_OPEN_THRESHOLD:
                     logger.warning(f"Circuit open after {_consecutive_poll_failures} failures — probing every {_CIRCUIT_OPEN_SLEEP}s")
             except Exception as e:
                 _consecutive_poll_failures += 1
                 _consecutive_ble_failures = 0
                 logger.warning(f"On-demand poll failed (failure #{_consecutive_poll_failures}): {e}")
-                await self.service.mqtt_service.send_data_async(f"{topic}/centralDevice/error", ErrorManager.to_json(E7002, str(e)))
+                await self.service.mqtt_service.send_poll_error(f"{topic}/centralDevice/error", ErrorManager.to_json(E7002, str(e)))
                 if _consecutive_poll_failures == _CIRCUIT_OPEN_THRESHOLD:
                     logger.warning(f"Circuit open after {_consecutive_poll_failures} failures — probing every {_CIRCUIT_OPEN_SLEEP}s")
 
@@ -3170,7 +3180,7 @@ class ApiMode:
                         topic = self.service.mqttConfig['topic']
                         await self.service.mqtt_service.send_data_async(
                             f"{topic}/centralDevice/firmwareUpdate",
-                            json.dumps(result),
+                            ErrorManager.firmware_mqtt_payload(result),
                         )
                         await self.rest_api.broadcast_state(self.service.device_state.copy())
                     except Exception as exc:

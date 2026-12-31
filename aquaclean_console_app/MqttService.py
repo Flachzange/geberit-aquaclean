@@ -19,6 +19,7 @@ class MqttService:
         self._stopping = threading.Event()
         # Only the application loop owns this latest-value-per-topic snapshot.
         self._retained_state = {}
+        self._poll_error = None
         logger.trace(f"self.mqttConfig['topic']: {self.mqttConfig['topic']}")
 
         self.mqttc = mqtt_client.Client(mqtt_client.CallbackAPIVersion.VERSION2, self.mqttConfig['client'] + str(int(time.time())))
@@ -543,6 +544,20 @@ class MqttService:
         for topic, value in self._retained_state.items():
             self._publish_retained(topic, value)
         logger.info("MQTT retained state replay requested (%d topics)", len(self._retained_state))
+
+    async def send_poll_error(self, topic, payload):
+        """Remember the exact publication so recovery cannot clear another fault."""
+        await self.send_data_async(topic, payload)
+        self._poll_error = (topic, payload)
+
+    async def clear_poll_error(self):
+        if self._poll_error is None:
+            return
+        topic, payload = self._poll_error
+        self._poll_error = None
+        if self._retained_state.get(topic) is payload:
+            from aquaclean_console_app.ErrorCodes import ErrorManager
+            await self.send_data_async(topic, ErrorManager.clear_error())
 
     async def send_data_async(self, topic, value):
         # All callers publish retained state/discovery (not commands). Keep

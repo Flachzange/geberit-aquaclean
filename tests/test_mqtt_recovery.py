@@ -1,0 +1,61 @@
+"""Exercise the actual MQTT cache without requiring a broker or BLE stack."""
+import asyncio
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+from aquaclean_console_app.ErrorCodes import ErrorManager, E0003, E7002
+
+
+def mqtt_service():
+    # Keep optional transport dependencies local to this test.
+    import sys
+    paho = Mock()
+    paho.mqtt.client.MQTT_ERR_SUCCESS = 0
+    with patch.dict(sys.modules, {"paho": paho, "paho.mqtt": paho.mqtt,
+                                  "paho.mqtt.client": paho.mqtt.client}):
+        from aquaclean_console_app.MqttService import MqttService
+    service = MqttService.__new__(MqttService)
+    service._stopping = asyncio.Event()
+    service._poll_error = None
+    service._retained_state = {}
+    service.mqttc = Mock()
+    service.mqttc.publish.return_value.rc = 0
+    return service
+
+
+class Recovery(unittest.IsolatedAsyncioTestCase):
+    def test_firmware_success_explicitly_clears_error(self):
+        result = {"error": None, "update_available": False}
+        before = {"error": "curl failed"}
+        self.assertEqual(json.loads(ErrorManager.firmware_mqtt_payload(before)), before)
+        self.assertEqual(json.loads(ErrorManager.firmware_mqtt_payload(result)),
+                         {"error": "", "update_available": False})
+        self.assertIsNone(result["error"])
+
+    async def test_recovery_replay_and_new_failure(self):
+        mqtt = mqtt_service()
+        topic = "test/centralDevice/error"
+        for code in (E0003, E7002):
+            mqtt.mqttc.reset_mock()
+            await mqtt.send_poll_error(topic, ErrorManager.to_json(code))
+            await mqtt.clear_poll_error()
+            await mqtt.clear_poll_error()
+            self.assertEqual(mqtt.mqttc.publish.call_count, 2)
+            mqtt._republish_state()
+            call = mqtt.mqttc.publish.call_args
+            self.assertTrue(call.kwargs["retain"])
+            data = json.loads(call.args[1])
+            self.assertEqual(data["code"], "E0000")
+            for key in ("timestamp", "hint", "doc_url"):
+                self.assertEqual(data[key], "")
+
+    async def test_never_clear_newer_publication_or_proxy(self):
+        mqtt = mqtt_service()
+        topic = "test/centralDevice/error"
+        await mqtt.send_poll_error(topic, ErrorManager.to_json(E0003))
+        await mqtt.send_data_async(topic, "another error")
+        await mqtt.send_data_async("test/esphomeProxy/error", "offline")
+        await mqtt.clear_poll_error()
+        self.assertEqual(mqtt._retained_state, {
+            topic: "another error", "test/esphomeProxy/error": "offline"})
