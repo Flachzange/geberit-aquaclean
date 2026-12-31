@@ -1,16 +1,18 @@
-name: AquaClean test image archive
+name: AquaClean test image publication
 on:
   push:
     branches: [test/build-56ac3ecad325]
 permissions:
   contents: read
+  packages: write
 jobs:
   package:
+    if: github.event.before == 'a9a159fa53a28dc0cc05196b86c4202dfadeb152'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       SOURCE: '56ac3ecad325c099b6df069a8588e341afe25a9c'
-      IMAGE: 'ghcr.io/flachzange/geberit-aquaclean-docker:test-56ac3ecad325'
+      IMAGE: 'ghcr.io/flachzange/geberit-aquaclean-docker:dev-56ac3ecad325'
     steps:
       - uses: actions/checkout@v5
         with:
@@ -23,23 +25,29 @@ jobs:
           set -euo pipefail
           docker build --platform linux/amd64 \
             --build-arg AQUACLEAN_REPO=https://github.com/Flachzange/geberit-aquaclean.git \
-            --build-arg AQUACLEAN_VERSION=test/aquaclean-maintenance-diagnostics \
+            --build-arg AQUACLEAN_VERSION=dev \
             --build-arg AQUACLEAN_COMMIT="$SOURCE" \
             --label org.opencontainers.image.revision="$SOURCE" \
             --label org.opencontainers.image.source=https://github.com/Flachzange/geberit-aquaclean \
-            --label org.opencontainers.image.version=test-56ac3ecad325 \
+            --label org.opencontainers.image.version=dev-56ac3ecad325 \
             --tag "$IMAGE" .
           test "$(docker run --rm "$IMAGE" cat /app/.aquaclean-commit)" = "$SOURCE"
           docker run --rm "$IMAGE" python -c 'from aquaclean_console_app.Maintenance import Maintenance; from aquaclean_console_app.IncidentReporting import IncidentReporting; from aquaclean_console_app.MqttService import MqttService; from aquaclean_console_app.aquaclean_core.Clients.AquaCleanBaseClient import AquaCleanBaseClient'
           docker run --rm "$IMAGE" python -m aquaclean_console_app --help > /dev/null
-      - name: Export image
-        run: |
-          set -eo pipefail
-          docker save "$IMAGE" | gzip -1 > aquaclean-test-56ac3ecad325.tar.gz
-          sha256sum aquaclean-test-56ac3ecad325.tar.gz
-      - uses: actions/upload-artifact@v4
+      - name: Login to GHCR
+        uses: docker/login-action@v3
         with:
-          name: aquaclean-test-56ac3ecad325
-          path: aquaclean-test-56ac3ecad325.tar.gz
-          compression-level: 0
-          retention-days: 14
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish and verify dev tags
+        run: |
+          set -euo pipefail
+          DEV="${IMAGE%:*}:dev"
+          docker push "$IMAGE"
+          docker tag "$IMAGE" "$DEV"
+          docker push "$DEV"
+          docker pull "$DEV"
+          test "$(docker inspect --format '{{.Id}}' "$IMAGE")" = "$(docker inspect --format '{{.Id}}' "$DEV")"
+          test "$(docker run --rm "$DEV" cat /app/.aquaclean-commit)" = "$SOURCE"
