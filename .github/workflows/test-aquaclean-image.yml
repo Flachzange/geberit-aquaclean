@@ -1,0 +1,45 @@
+name: AquaClean test image archive
+on:
+  push:
+    branches: [test/build-56ac3ecad325]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SOURCE: '56ac3ecad325c099b6df069a8588e341afe25a9c'
+      IMAGE: 'ghcr.io/flachzange/geberit-aquaclean-docker:test-56ac3ecad325'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: Flachzange/geberit-aquaclean-docker
+          ref: '566d01b078ead42f8d2a17beb2e1eea7c8333b9f'
+          persist-credentials: false
+      - name: Build and verify the pinned amd64 image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 \
+            --build-arg AQUACLEAN_REPO=https://github.com/Flachzange/geberit-aquaclean.git \
+            --build-arg AQUACLEAN_VERSION=test/aquaclean-maintenance-diagnostics \
+            --build-arg AQUACLEAN_COMMIT="$SOURCE" \
+            --label org.opencontainers.image.revision="$SOURCE" \
+            --label org.opencontainers.image.source=https://github.com/Flachzange/geberit-aquaclean \
+            --label org.opencontainers.image.version=test-56ac3ecad325 \
+            --tag "$IMAGE" .
+          test "$(docker run --rm "$IMAGE" cat /app/.aquaclean-commit)" = "$SOURCE"
+          docker run --rm "$IMAGE" python -c 'from aquaclean_console_app.Maintenance import Maintenance; from aquaclean_console_app.IncidentReporting import IncidentReporting; from aquaclean_console_app.MqttService import MqttService; from aquaclean_console_app.aquaclean_core.Clients.AquaCleanBaseClient import AquaCleanBaseClient'
+          docker run --rm "$IMAGE" python -m aquaclean_console_app --help > /dev/null
+      - name: Export image
+        run: |
+          set -eo pipefail
+          docker save "$IMAGE" | gzip -1 > aquaclean-test-56ac3ecad325.tar.gz
+          sha256sum aquaclean-test-56ac3ecad325.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aquaclean-test-56ac3ecad325
+          path: aquaclean-test-56ac3ecad325.tar.gz
+          compression-level: 0
+          retention-days: 14
