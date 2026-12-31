@@ -69,3 +69,28 @@ class MaintenanceTest(unittest.IsolatedAsyncioTestCase):
                 expected = {"_run_service", "_on_poll_done"} if cls.name == "ServiceMode" else {
                     "_fetch_state_and_info", "_fetch_background_state"}
                 self.assertEqual(methods, expected)
+
+    async def test_partial_filter_never_replaces_valid_snapshot(self):
+        old = dict.fromkeys(FILTER, 1)
+        self.state["filter_status"] = old
+        self.filters.return_value = {"days_until_filter_change": 189, "last_filter_reset": None}
+        with self.assertLogs(level="WARNING"):
+            await self.job.refresh(self.client)
+        self.assertIs(self.state["filter_status"], old)
+        self.assertEqual(self.job.due["filterStatus"], self.now + 1800)
+        self.assertEqual(self.publish.await_count, 7)
+        self.assertTrue(all("/descaleStatistics/" in c.args[0] for c in self.publish.await_args_list))
+
+    async def test_transport_reset_aborts_session_in_both_modes(self):
+        class Reconnect(Exception):
+            pass
+        for reconnect in (None, Reconnect):
+            self.job.due["filterStatus"] = 0
+            self.filters.side_effect = ConnectionResetError("write interrupted")
+            with self.assertLogs(level="WARNING"), self.assertRaises(reconnect or ConnectionResetError):
+                await self.job.refresh(self.client, reconnect=reconnect)
+            self.descale.assert_not_awaited()
+            self.assertEqual(self.job.due["filterStatus"], self.now + 1800)
+            self.assertEqual(self.job.due["descaleStatistics"], 0)
+        await self.job.refresh(self.client)
+        self.descale.assert_awaited_once()

@@ -648,7 +648,8 @@ class ServiceMode:
             else:
                 logger.info("MQTT disabled (no server configured in [MQTT] section)")
 
-        self.maintenance = Maintenance(self.mqtt_service, self.mqttConfig["topic"], self.device_state)
+        self.maintenance = Maintenance(self.mqtt_service, self.mqttConfig["topic"], self.device_state,
+                                       response_timeout=BLEPeripheralTimeoutError)
 
     async def run(self):
         device_id = config.get("BLE", "device_id")
@@ -808,7 +809,7 @@ class ServiceMode:
                             await self.mqtt_service.send_data_async(
                                 f"{_t}/peripheralDevice/information/commonSettings/{_key}", str(_val))
 
-                await self.maintenance.refresh(self.client)
+                await self.maintenance.refresh(self.client, reconnect=ManualReconnectRequested)
 
                 # Cache firmware versions and log them (device identification at connect time)
                 fw = self.client.firmware_versions or {}
@@ -906,8 +907,8 @@ class ServiceMode:
                     f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0010, msg))
                 await self._set_ble_status("error", error_msg=msg, error_code=E0010.code, error_hint=e.hint())
                 break  # stop recovery loop — polling permanently disabled for unsupported devices
-            except ManualReconnectRequested:
-                logger.info("Manual reconnect requested — reconnecting...")
+            except ManualReconnectRequested as reason:
+                logger.info("Reconnecting: %s", str(reason) or "manual request")
                 await self.mqtt_service.send_data_async(
                     f"{self.mqttConfig['topic']}/centralDevice/connected", "Reconnecting..."
                 )
@@ -1052,7 +1053,7 @@ class ServiceMode:
             await self.on_state_updated(self.device_state.copy())
 
     async def _on_poll_done(self, millis: int):
-        await self.maintenance.refresh(self.client)
+        await self.maintenance.refresh(self.client, reconnect=ManualReconnectRequested)
         self.device_state["last_poll_ms"] = millis
         # Capture connect times before resetting (non-zero only on first poll after reconnect)
         _ble_ms         = self.device_state.get("last_ble_ms")
