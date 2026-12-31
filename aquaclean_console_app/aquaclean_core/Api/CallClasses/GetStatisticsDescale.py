@@ -27,6 +27,8 @@ class GetStatisticsDescale:
 
     def result(self, data: bytearray) -> StatisticsDescale:
         logger.trace("GetStatisticsDescale: result, len=%d", len(data))
+        if len(data) < 16:
+            raise ValueError(f"Truncated descaling statistics ({len(data)} of 16 bytes)")
         sd = StatisticsDescale()
         pos = 0
         sd.unposted_shower_cycles          = int.from_bytes(data[pos:pos+1], 'little'); pos += 1

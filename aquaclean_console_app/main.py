@@ -8,6 +8,7 @@ import argparse
 import traceback
 import sys
 import time
+from aquaclean_console_app.Maintenance import Maintenance, descale_values
 import importlib.metadata
 from datetime import datetime, timezone
 from aiorun import run, shutdown_waits_for
@@ -647,6 +648,8 @@ class ServiceMode:
             else:
                 logger.info("MQTT disabled (no server configured in [MQTT] section)")
 
+        self.maintenance = Maintenance(self.mqtt_service, self.mqttConfig["topic"], self.device_state)
+
     async def run(self):
         device_id = config.get("BLE", "device_id")
         try:
@@ -805,12 +808,7 @@ class ServiceMode:
                             await self.mqtt_service.send_data_async(
                                 f"{_t}/peripheralDevice/information/commonSettings/{_key}", str(_val))
 
-                # Filter status — fetch once at connect time so the web UI shows it immediately.
-                try:
-                    self.device_state["filter_status"] = await self.client.base_client.get_filter_status_async()
-                except BLEPeripheralTimeoutError:
-                    logger.warning("GetFilterStatus timed out at connect — filter data will be unavailable")
-                    self.device_state["filter_status"] = None
+                await self.maintenance.refresh(self.client)
 
                 # Cache firmware versions and log them (device identification at connect time)
                 fw = self.client.firmware_versions or {}
@@ -1054,6 +1052,7 @@ class ServiceMode:
             await self.on_state_updated(self.device_state.copy())
 
     async def _on_poll_done(self, millis: int):
+        await self.maintenance.refresh(self.client)
         self.device_state["last_poll_ms"] = millis
         # Capture connect times before resetting (non-zero only on first poll after reconnect)
         _ble_ms         = self.device_state.get("last_ble_ms")
@@ -1641,20 +1640,7 @@ class ServiceMode:
         await self.client.reset_filter_counter()
         # Re-fetch filter status so device_state, SSE and MQTT reflect the reset immediately.
         new_fs = await self.client.base_client.get_filter_status_async()
-        self.device_state["filter_status"] = new_fs
-        topic = self.mqttConfig['topic']
-        await self.mqtt_service.send_data_async(
-            f"{topic}/peripheralDevice/information/filterStatus/daysUntilFilterChange",
-            str(new_fs.get("days_until_filter_change", "")))
-        await self.mqtt_service.send_data_async(
-            f"{topic}/peripheralDevice/information/filterStatus/lastFilterReset",
-            str(new_fs.get("last_filter_reset") or 0))
-        await self.mqtt_service.send_data_async(
-            f"{topic}/peripheralDevice/information/filterStatus/filterResetCount",
-            str(new_fs.get("filter_reset_count", "")))
-        await self.mqtt_service.send_data_async(
-            f"{topic}/peripheralDevice/information/filterStatus/nextFilterChange",
-            str(new_fs.get("next_filter_change") or 0))
+        await self.maintenance.publish("filterStatus", new_fs)
         if self.on_state_updated:
             await self.on_state_updated(self.device_state.copy())
 
@@ -2229,34 +2215,16 @@ class ApiMode:
         return result
 
     async def get_filter_status(self):
-        topic = self.service.mqttConfig['topic']
         if self.ble_connection == "persistent":
             if self.service.client is None:
                 self._http_error(503, E4003)
             result = await self.service.client.base_client.get_filter_status_async()
         else:
             result = await self._on_demand(self._fetch_filter_status)
-        await self._publish_filter_status_to_mqtt(result, topic)
+        await self.service.maintenance.publish("filterStatus", result)
         return result
 
-    async def _publish_filter_status_to_mqtt(self, result: dict, topic: str):
-        await self.service.mqtt_service.send_data_async(
-            f"{topic}/peripheralDevice/information/filterStatus/daysUntilFilterChange",
-            str(result.get("days_until_filter_change", "")))
-        last_reset = result.get("last_filter_reset") or 0
-        await self.service.mqtt_service.send_data_async(
-            f"{topic}/peripheralDevice/information/filterStatus/lastFilterReset",
-            str(last_reset))
-        await self.service.mqtt_service.send_data_async(
-            f"{topic}/peripheralDevice/information/filterStatus/filterResetCount",
-            str(result.get("filter_reset_count", "")))
-        next_change = result.get("next_filter_change") or 0
-        await self.service.mqtt_service.send_data_async(
-            f"{topic}/peripheralDevice/information/filterStatus/nextFilterChange",
-            str(next_change))
-
     async def get_statistics_descale(self):
-        topic = self.service.mqttConfig['topic']
         if self.ble_connection == "persistent":
             if self.service.client is None:
                 self._http_error(503, E4003)
@@ -2264,13 +2232,7 @@ class ApiMode:
             result = self._statistics_descale_to_dict(sd)
         else:
             result = await self._on_demand(self._fetch_statistics_descale)
-        await self.service.mqtt_service.send_data_async(f"{topic}/peripheralDevice/information/descaleStatistics/unpostedShowerCycles",          str(result["unposted_shower_cycles"]))
-        await self.service.mqtt_service.send_data_async(f"{topic}/peripheralDevice/information/descaleStatistics/daysUntilNextDescale",          str(result["days_until_next_descale"]))
-        await self.service.mqtt_service.send_data_async(f"{topic}/peripheralDevice/information/descaleStatistics/daysUntilShowerRestricted",     str(result["days_until_shower_restricted"]))
-        await self.service.mqtt_service.send_data_async(f"{topic}/peripheralDevice/information/descaleStatistics/showerCyclesUntilConfirmation", str(result["shower_cycles_until_confirmation"]))
-        await self.service.mqtt_service.send_data_async(f"{topic}/peripheralDevice/information/descaleStatistics/dateTimeAtLastDescale",         str(result["date_time_at_last_descale"]))
-        await self.service.mqtt_service.send_data_async(f"{topic}/peripheralDevice/information/descaleStatistics/dateTimeAtLastDescalePrompt",   str(result["date_time_at_last_descale_prompt"]))
-        await self.service.mqtt_service.send_data_async(f"{topic}/peripheralDevice/information/descaleStatistics/numberOfDescaleCycles",         str(result["number_of_descale_cycles"]))
+        await self.service.maintenance.publish("descaleStatistics", result)
         return result
 
     async def get_initial_operation_date(self):
@@ -2530,17 +2492,7 @@ class ApiMode:
         sd = await client.base_client.get_statistics_descale_async()
         return self._statistics_descale_to_dict(sd)
 
-    @staticmethod
-    def _statistics_descale_to_dict(sd) -> dict:
-        return {
-            "unposted_shower_cycles":           sd.unposted_shower_cycles,
-            "days_until_next_descale":          sd.days_until_next_descale,
-            "days_until_shower_restricted":     sd.days_until_shower_restricted,
-            "shower_cycles_until_confirmation": sd.shower_cycles_until_confirmation,
-            "date_time_at_last_descale":        sd.date_time_at_last_descale,
-            "date_time_at_last_descale_prompt": sd.date_time_at_last_descale_prompt,
-            "number_of_descale_cycles":         sd.number_of_descale_cycles,
-        }
+    _statistics_descale_to_dict = staticmethod(descale_values)
 
     async def _fetch_initial_op_date(self, client):
         date = await client.base_client.get_device_initial_operation_date()
@@ -2920,9 +2872,6 @@ class ApiMode:
         fw = info.get("firmware_versions") or {}
         await self.service.mqtt_service.send_data_async(
             f"{topic}/peripheralDevice/information/firmwareVersion",              str(fw.get("main", "")))
-        fs = info.get("filter_status") or {}
-        if fs:
-            await self._publish_filter_status_to_mqtt(fs, topic)
         ps = info.get("profile_settings") or {}
         if ps:
             await self._publish_profile_settings_to_mqtt(ps, topic)
@@ -3029,7 +2978,7 @@ class ApiMode:
                         self._firmware_version_ready.set()
                     await self._publish_identification_to_mqtt(result)
                 else:
-                    result = await self._on_demand(self._fetch_state, background_poll=True)
+                    result = await self._on_demand(self._fetch_background_state, background_poll=True)
                     if result is None:
                         continue  # watchdog went offline while waiting for the BLE lock
                 # Success — close circuit.
@@ -3230,16 +3179,16 @@ class ApiMode:
         profile_settings = self.service.device_state["profile_settings"]
         return {**state, "profile_settings": profile_settings}
 
+    async def _fetch_background_state(self, client):
+        await self.service.maintenance.refresh(client)
+        return await self._fetch_state(client)
+
     async def _fetch_state_and_info(self, client):
         """Used for the first on-demand poll only: fetch state + identification in one BLE session."""
         ident = await client.base_client.get_device_identification_async(0)
-        # Read filter status during the initial info poll. Ordering is no longer a
-        # workaround: split GetSPL polling was validated to preserve 0x59 on RS30.0 TS206.
-        try:
-            filter_status = await client.base_client.get_filter_status_async()
-        except BLEPeripheralTimeoutError:
-            logger.warning("GetFilterStatus (0x59) timed out — device may be stuck for this proc; skipping, filter_status=None")
-            filter_status = None
+        # Keep 0x59 before the split GetSPL requests on RS30.0 TS206.
+        await self.service.maintenance.refresh(client)
+        filter_status = self.service.device_state.get("filter_status")
         state = await self._fetch_state(client, _skip_profile=True)
 
         # Remaining identification calls.
@@ -3313,9 +3262,7 @@ class ApiMode:
             await client.reset_filter_counter()
             # Re-fetch filter status so device_state and SSE reflect the reset immediately.
             new_fs = await client.base_client.get_filter_status_async()
-            self.service.device_state["filter_status"] = new_fs
-            topic = self.service.mqttConfig['topic']
-            await self._publish_filter_status_to_mqtt(new_fs, topic)
+            await self.service.maintenance.publish("filterStatus", new_fs)
             await self.rest_api.broadcast_state(self.service.device_state.copy())
         elif command == "trigger-flush-manually":
             await client.trigger_flush_manually()
