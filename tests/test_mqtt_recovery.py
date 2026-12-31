@@ -69,7 +69,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         tree = ast.parse((Path(__file__).parents[1] / "aquaclean_console_app/main.py").read_text())
         methods = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)}
         self.assertNotIn("ErrorManager.clear_error()", ast.unparse(methods["_run_service"]))
-        ns = {"esphome_host": None}
+        ns = {"esphome_host": None, "ManualReconnectRequested": RuntimeError}
         exec(compile(ast.Module([methods["_on_poll_done"]], []), "main.py", "exec"), ns)
         mqtt = mqtt_service()
         topic = "test/centralDevice/error"
