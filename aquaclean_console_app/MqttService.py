@@ -20,6 +20,7 @@ class MqttService:
         self._stopping = threading.Event()
         # Only the application loop owns this latest-value-per-topic snapshot.
         self._retained_state = {}
+        self._error_revisions = {}
         self._poll_error = None
         logger.trace(f"self.mqttConfig['topic']: {self.mqttConfig['topic']}")
 
@@ -557,6 +558,9 @@ class MqttService:
         except Exception:
             logger.exception("Could not report MQTT command failure")
 
+    def error_revision(self, topic):
+        return self._error_revisions.get(topic, 0)
+
     async def send_poll_error(self, topic, payload):
         """Remember the exact publication so recovery cannot clear another fault."""
         await self.send_data_async(topic, payload)
@@ -576,6 +580,8 @@ class MqttService:
         # only the latest value per topic, including empty retained deletions.
         if self._stopping.is_set():
             return
+        if topic.endswith("/error"):
+            self._error_revisions[topic] = self.error_revision(topic) + 1
         self._retained_state[topic] = value
         self._publish_retained(topic, value)
 

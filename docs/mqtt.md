@@ -62,11 +62,19 @@ Published immediately before each poll cycle so clients can compute a countdown.
 
 Set `mqttLogLevel = WARNING` (default) or `DEBUG` in `[MQTT]`. This setting
 does not change Python logging, operational telemetry or the API watchdog.
-At WARNING an API timeout (E1001) or failed BLE background poll (E0002,
-E0003) starts a separate 60-second monotonic deadline for that path.
-A complete recovery cancels it. Alternating poll codes, a long polling interval
-or a circuit-breaker pause do not restart the deadline. The deadline can
-expire before a scheduled retry. Disabling polling does not start a timer.
+At WARNING an API timeout (E1001) escalates after 60 seconds of continuous
+unavailability. Transient BLE background faults require both 60 seconds and
+at least two failed polls. In on-demand mode the first failure brings the
+next poll forward to at most 15 seconds. The configured interval stays
+unchanged. A successful poll restores the normal schedule. Pausing polling
+cancels pending BLE escalation without claiming recovery.
+
+Alternating discovery and communication timeouts keep their original
+deadline even during a circuit-breaker pause. An overlapping API outage
+defers unconfirmed BLE alerts until a fresh poll can provide evidence.
+An independent confirmed BLE failure stays visible. Unexpected poll errors
+can supersede a published transient alert. A newer unrelated error on the
+same MQTT topic wins over both delayed escalation and recovery.
 Specific permanent GATT rejections and unexpected loop errors are immediate.
 A GATT notification timeout can retain E7002 without becoming a second
 immediate generic alarm. DEBUG reports even the first transient failure.
@@ -77,7 +85,8 @@ fields clear obsolete MQTT metadata, including the firmware check error.
 `centralDevice/diagnostics` and `esphomeProxy/diagnostics` are retained JSON
 snapshots below the topic prefix. They include health, last success at the
 time of publication, active details and the previous incident with recovery
-time. These snapshots update on transitions and failed polls. The previous
+time. Snapshots update on transitions, failed polls and the first success at least
+60 seconds after the last snapshot. The previous
 incident is held in memory for the current process lifetime.
 
 Inspect `stage`, `cause` and `evidence` in the diagnostic snapshot. An API

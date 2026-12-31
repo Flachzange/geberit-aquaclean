@@ -19,6 +19,7 @@ def mqtt_service():
     service._stopping = asyncio.Event()
     service._poll_error = None
     service._retained_state = {}
+    service._error_revisions = {}
     service.mqttc = Mock()
     service.mqttc.publish.return_value.rc = 0
     return service
@@ -59,3 +60,55 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         await mqtt.clear_poll_error()
         self.assertEqual(mqtt._retained_state, {
             topic: "another error", "test/esphomeProxy/error": "offline"})
+
+    async def test_pending_poll_cannot_overwrite_newer_fault(self):
+        from aquaclean_console_app.ErrorCodes import E0010
+        from aquaclean_console_app.IncidentReporting import IncidentReporting
+        mqtt = mqtt_service()
+        now = 0
+        report = IncidentReporting(mqtt, "test", clock=lambda: now)
+        await report.failed(E0003, {})
+        await report.failed(E0003, {})
+        topic = "test/centralDevice/error"
+        await mqtt.send_data_async(topic, ErrorManager.to_json(E0010))
+        now = 60
+        await report.active["centralDevice"].timer
+        await report.recovered("centralDevice")
+        self.assertEqual(json.loads(mqtt._retained_state[topic])["code"], "E0010")
+
+    async def test_unexpected_error_replaces_previous_poll_error_once(self):
+        from aquaclean_console_app.IncidentReporting import IncidentReporting
+        mqtt = mqtt_service()
+        now = 0
+        report = IncidentReporting(mqtt, "test", clock=lambda: now)
+        await report.failed(E0003, {})
+        await report.failed(E0003, {})
+        now = 60
+        await report.active["centralDevice"].timer
+        await report.failed(E7002, {"stage": "poll"})
+        await report.failed(E7002, {"stage": "poll"})
+        await report.recovered("centralDevice")
+        codes = [json.loads(c.args[1])["code"] for c in mqtt.mqttc.publish.call_args_list
+                 if c.args[0].endswith("/error")]
+        self.assertEqual(codes, ["E0003", "E7002", "E0000"])
+
+    async def test_persistent_poll_completion_clears_published_error(self):
+        import ast
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        tree = ast.parse((Path(__file__).parents[1] / "aquaclean_console_app/main.py").read_text())
+        methods = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)}
+        self.assertNotIn("ErrorManager.clear_error()", ast.unparse(methods["_run_service"]))
+        ns = {"esphome_host": None, "ManualReconnectRequested": RuntimeError}
+        exec(compile(ast.Module([methods["_on_poll_done"]], []), "main.py", "exec"), ns)
+        mqtt = mqtt_service()
+        topic = "test/centralDevice/error"
+        from aquaclean_console_app.IncidentReporting import IncidentReporting
+        incidents = IncidentReporting(mqtt, "test", "DEBUG")
+        service = SimpleNamespace(incidents=incidents, device_state={}, mqtt_service=mqtt, client=Mock(),
+                                  maintenance=AsyncMock(), record_poll_stats=None, on_state_updated=None)
+        await incidents.failed(E0003, {"stage": "device_response"})
+        await ns["_on_poll_done"](service, 30)
+        self.assertEqual(json.loads(mqtt._retained_state[topic])["code"], "E0000")

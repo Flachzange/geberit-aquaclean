@@ -13,6 +13,7 @@ from aquaclean_console_app.IncidentReporting import IncidentReporting, evidence
 class Incidents(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.mqtt = AsyncMock()
+        self.mqtt.error_revision = Mock(return_value=0)
         self.now = 0
         self.report = IncidentReporting(self.mqtt, "test", clock=lambda: self.now)
         self.addCleanup(self.report.close)
@@ -142,3 +143,102 @@ class Incidents(unittest.IsolatedAsyncioTestCase):
         await self.report.failed(E0003, evidence(connector, Exception("connection rejected")))
         self.assertEqual(self.report.active["centralDevice"].latest["cause"], "ble")
         self.assertNotIn("esphomeProxy", self.report.active)
+
+    async def test_isolated_failure_at_120_seconds_requires_confirmation(self):
+        await self.report.failed(E0003, {"stage": "device_response"})
+        self.assertEqual(self.report.next_poll_delay(120), 15)
+        self.assertEqual(self.report.next_poll_delay(10), 10)
+        self.assertEqual(self.report.next_poll_delay(0), 0)
+        self.now = 60
+        await self.report.active["centralDevice"].timer
+        self.mqtt.send_poll_error.assert_not_awaited()
+        await self.report.recovered("centralDevice")
+        self.assertEqual(self.report.next_poll_delay(120), 120)
+        self.mqtt.clear_poll_error.assert_not_awaited()
+
+    async def test_second_failure_after_deadline_is_reported_once(self):
+        await self.report.failed(E0002, {})
+        self.now = 60
+        await self.report.active["centralDevice"].timer
+        await self.report.failed(E0003, {})
+        await self.report.failed(E0002, {})
+        self.mqtt.send_poll_error.assert_awaited_once()
+
+    async def test_paused_polling_cancels_pending_alarm(self):
+        await self.report.failed(E0002, {})
+        await self.report.failed(E0003, {})
+        self.report.set_polling(False)
+        self.now = 120
+        await asyncio.sleep(0)
+        self.report.set_polling(True)
+        await self.report.failed(E0003, {})
+        self.assertEqual(self.report.next_poll_delay(120), 15)
+        self.mqtt.send_poll_error.assert_not_awaited()
+
+    async def test_notify_timeout_then_api_outage_is_one_alarm(self):
+        for _ in range(2):
+            await self.report.failed(E7002, {"stage": "gatt_notify", "timeout": True,
+                                              "cleanup": [{"exception": "connection reset"}]})
+        await self.report.failed(E1001, {})
+        self.now = 60
+        await self.report.active["esphomeProxy"].timer
+        self.assertEqual([x["code"] for x in self.errors()], ["E1001"])
+        self.assertEqual(self.report.active["centralDevice"].latest["cause"], "unknown")
+        await self.report.recovered("esphomeProxy")
+        self.assertIn("centralDevice", self.report.active)
+        await self.report.recovered("centralDevice")
+        self.mqtt.send_poll_error.assert_not_awaited()
+        self.mqtt.clear_poll_error.assert_not_awaited()
+
+    async def test_confirmed_ble_rejection_survives_proxy_outage(self):
+        await self.report.failed(E1001, {})
+        await self.report.failed(E0003, {"ble_response": "invalid length", "permanent_ble_error": True})
+        self.mqtt.send_poll_error.assert_awaited_once()
+
+    async def test_snapshot_heartbeat(self):
+        await self.report.recovered("centralDevice")
+        self.now = 59
+        await self.report.recovered("centralDevice")
+        self.mqtt.send_data_async.assert_awaited_once()
+        self.now = 60
+        await self.report.recovered("centralDevice")
+        self.assertEqual(self.mqtt.send_data_async.await_count, 2)
+
+    async def test_real_poll_loop_retries_once_then_resumes_120_seconds(self):
+        import time
+        from aquaclean_console_app.IncidentReporting import stamp
+
+        path = Path(__file__).parents[1] / "aquaclean_console_app/main.py"
+        fn = next(n for n in ast.walk(ast.parse(path.read_text()))
+                  if isinstance(n, ast.AsyncFunctionDef) and n.name == "_polling_loop")
+        delays = []
+
+        async def advance(waiter, timeout):
+            waiter.close()
+            delays.append(timeout)
+            self.now += timeout
+            if len(delays) == 1:
+                raise TimeoutError
+            raise asyncio.CancelledError
+
+        ns = dict(time=time, logger=Mock(), esphome_host=None, E0003=E0003, stamp=stamp,
+                  UnsupportedDeviceError=ValueError, ESPHomeConnectionError=ConnectionError,
+                  ESPHomeDeviceNotFoundError=LookupError, BleakError=RuntimeError,
+                  asyncio=SimpleNamespace(wait_for=advance, TimeoutError=TimeoutError,
+                                          CancelledError=asyncio.CancelledError))
+        exec(compile(ast.Module([fn], []), str(path), "exec"), ns)
+        service = SimpleNamespace(incidents=self.report, mqttConfig={"topic": "test"},
+                                  mqtt_service=self.mqtt, device_state={},
+                                  _publish_poll_timing=AsyncMock())
+        api = SimpleNamespace(service=service, _poll_interval=120, ble_connection="on-demand",
+                              _shutdown_event=asyncio.Event(), _poll_wakeup=asyncio.Event(),
+                              _fetch_state_and_info=Mock(), _publish_identification_to_mqtt=AsyncMock(),
+                              _on_demand=AsyncMock(side_effect=[TimeoutError(), {}]),
+                              rest_api=AsyncMock(), _poll_stats=Mock(),
+                              _publish_performance_stats_mqtt=AsyncMock())
+        await ns["_polling_loop"](api)
+        self.assertEqual(delays, [15, 120])
+        self.assertEqual(api._poll_interval, 120)
+        self.assertEqual(api._on_demand.await_count, 2)
+        self.mqtt.send_poll_error.assert_not_awaited()
+        self.mqtt.clear_poll_error.assert_not_awaited()

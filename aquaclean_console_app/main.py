@@ -506,6 +506,9 @@ class NullMqttService:
     def command_failure(self, command, error):
         pass
 
+    def error_revision(self, topic):
+        return 0
+
     async def send_poll_error(self, topic, payload):
         pass
 
@@ -1494,7 +1497,6 @@ class ServiceMode:
                 logger.error(f"Failed to connect to ESP32 proxy for recovery: {e}")
                 logger.warning("Falling back to local BLE scanning")
                 await self._update_esphome_proxy_state(connected=False, error=f"Recovery connection failed: {e}", error_code=E2005.code, error_hint=E2005.hint)
-                await self.mqtt_service.send_data_async(f"{topic}/centralDevice/error", ErrorManager.to_json(E2005, str(e)))
                 await self._set_ble_status(
                     "error",
                     error_msg=f"ESP32 proxy unavailable during recovery — using local BLE scan: {e}",
@@ -1901,6 +1903,7 @@ class ApiMode:
             self._http_error(400, E4002, f"Value {value} is invalid. Must be >= 0 (0 = disabled)")
         old_interval = self._poll_interval
         self._poll_interval = value
+        self.service.incidents.set_polling(value > 0)
         self.service.device_state["poll_interval"] = value
         if old_interval == 0 and value > 0:
             # Reset the countdown epoch so the webapp starts the countdown immediately
@@ -2675,7 +2678,9 @@ class ApiMode:
                 # immediate recovery without changing the configured interval.
                 self._esphome_recovered_pending = True
                 self._poll_wakeup.set()
-            if previous is not True:
+            if previous is True:
+                await self.service.incidents.recovered("esphomeProxy")
+            else:
                 logger.info("ESPHome API watchdog: online")
                 await self.service._update_esphome_proxy_state(
                     connected=True, error="No error", error_code="E0000"
@@ -2990,6 +2995,7 @@ class ApiMode:
         _consecutive_ble_failures = 0  # only verified E0002 may reboot the proxy
         _CIRCUIT_OPEN_THRESHOLD = 3    # failures before circuit opens (3 × 10s scan = 30s max lag)
         _CIRCUIT_OPEN_SLEEP     = 60   # seconds between probe attempts when open
+        self.service.incidents.set_polling(self._poll_interval > 0)
         _first_poll = True  # poll immediately on startup; then sleep between cycles
 
         while True:
@@ -3014,7 +3020,10 @@ class ApiMode:
             if not (_first_poll and self._poll_interval > 0):
                 try:
                     if self._poll_interval > 0:
-                        await asyncio.wait_for(self._poll_wakeup.wait(), timeout=self._poll_interval)
+                        delay = self._poll_interval
+                        if self.ble_connection == "on-demand":
+                            delay = self.service.incidents.next_poll_delay(delay)
+                        await asyncio.wait_for(self._poll_wakeup.wait(), timeout=delay)
                     else:
                         await self._poll_wakeup.wait()   # interval=0: wait until re-enabled
                     self._poll_wakeup.clear()
@@ -3035,8 +3044,8 @@ class ApiMode:
 
             if self._shutdown_event.is_set():
                 return
-            if self.ble_connection != "on-demand":
-                continue  # persistent mode handles its own polling
+            if self._poll_interval <= 0 or self.ble_connection != "on-demand":
+                continue  # paused or persistent polling
             if esphome_host and self._esphome_watchdog_online is False:
                 continue  # API went offline during the polling interval
 
