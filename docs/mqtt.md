@@ -27,14 +27,14 @@ is required when the broker becomes available again.
 
 ## Published topics (outgoing)
 
-The application publishes to these topics.  All messages are published with `retain=True`.
+The application publishes to these topics.  State messages are retained. Command failures are transient events.
 
 ### Connection status
 
 | Topic | Values | Description |
 |-------|--------|-------------|
 | `{prefix}/centralDevice/connected` | `Connecting to <addr> ...` → `True` → `False` | BLE connection lifecycle |
-| `{prefix}/centralDevice/error` | JSON (see below) | Last BLE error; cleared to `{"code":"E0000","message":"No error",...}` on each new connect attempt |
+| `{prefix}/centralDevice/error` | JSON (see below) | Active poll error. A complete successful poll clears a published alert with `E0000` |
 | `{prefix}/centralDevice/timings` | JSON | Connect timing breakdown: `{"connect_ms":N,"esphome_api_ms":N,"ble_ms":N}` |
 | `{prefix}/centralDevice/systemInfo` | JSON | App version, OS, libraries, BLE adapter details — published once on startup |
 | `{prefix}/centralDevice/performanceStats` | JSON | Per-mode timing statistics — published after every poll |
@@ -53,10 +53,39 @@ Published immediately before each poll cycle so clients can compute a countdown.
 {
   "code": "E7002",
   "message": "No response from BLE peripheral ...",
-  "hint": "Usually a restart of the BLE peripheral is required.",
+  "hint": "Check the failed operation and the accompanying transport diagnostics.",
   "timestamp": "2026-02-21T10:26:15.158749Z"
 }
 ```
+
+### Background error reporting
+
+Set `mqttLogLevel = WARNING` (default) or `DEBUG` in `[MQTT]`. This setting
+does not change Python logging, operational telemetry or the API watchdog.
+At WARNING an API timeout (E1001) or failed BLE background poll (E0002,
+E0003) starts a separate 60-second monotonic deadline for that path.
+A complete recovery cancels it. Alternating poll codes, a long polling interval
+or a circuit-breaker pause do not restart the deadline. The deadline can
+expire before a scheduled retry. Disabling polling does not start a timer.
+Specific permanent GATT rejections and unexpected loop errors are immediate.
+A GATT notification timeout can retain E7002 without becoming a second
+immediate generic alarm. DEBUG reports even the first transient failure.
+
+After startup initialization, only a reported incident produces a matching
+E0000 on recovery. API recovery cannot clear a BLE poll incident. Empty text
+fields clear obsolete MQTT metadata, including the firmware check error.
+`centralDevice/diagnostics` and `esphomeProxy/diagnostics` are retained JSON
+snapshots below the topic prefix. They include health, last success at the
+time of publication, active details and the previous incident with recovery
+time. These snapshots update on transitions and failed polls. The previous
+incident is held in memory for the current process lifetime.
+
+Inspect `stage`, `cause` and `evidence` in the diagnostic snapshot. An API
+transport failure need not be a Wi-Fi fault. A timeout without supporting
+evidence remains unknown, even if a later cleanup fails. Scan counts are
+packets, not unique devices. REST commands return errors immediately.
+In API mode MQTT handler failures also publish a non-retained JSON event
+with `command` and `detail` on `{prefix}/centralDevice/commandFailure`.
 
 ### ESP32 proxy status (when `[ESPHOME] host` is configured)
 

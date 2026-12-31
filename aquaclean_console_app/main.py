@@ -9,6 +9,7 @@ import traceback
 import sys
 import time
 import importlib.metadata
+from functools import cached_property
 from datetime import datetime, timezone
 from aiorun import run, shutdown_waits_for
 
@@ -27,6 +28,7 @@ from aquaclean_console_app.MqttService                                          
 from aquaclean_console_app.RestApiService                                           import RestApiService
 from aquaclean_console_app.myEvent                                                  import myEvent
 from aquaclean_console_app.aquaclean_utils                                          import utils
+from aquaclean_console_app.IncidentReporting import IncidentReporting, evidence, stamp
 from aquaclean_console_app.ErrorCodes                                               import (
     ErrorCode, ErrorManager, E0000, E0001, E0002, E0003, E0010, E1001, E1002,
     E2001, E2002, E2003, E2004, E2005,
@@ -501,6 +503,9 @@ class NullMqttService:
     async def start_async(self, loop):
         pass
 
+    def command_failure(self, command, error):
+        pass
+
     async def send_poll_error(self, topic, payload):
         pass
 
@@ -571,6 +576,11 @@ _COMMON_SETTING_RANGES = {
 
 
 class ServiceMode:
+    @cached_property
+    def incidents(self):
+        return IncidentReporting(self.mqtt_service, self.mqttConfig["topic"],
+                                 config.get("MQTT", "mqttLogLevel", fallback="WARNING"))
+
     def __init__(self, mqtt_enabled=True, shutdown_event: asyncio.Event | None = None,
                  firmware_version_ready_event: asyncio.Event | None = None,
                  register_direct_mqtt_handlers: bool = True):
@@ -625,9 +635,6 @@ class ServiceMode:
             "bssid": None,                    # WiFi access point BSSID
             "diagnostics_updated_at": None,   # UTC time of last successful sensor snapshot
         }
-        # MQTT proxy errors are events, not a refreshed telemetry value. Keep
-        # one published error per continuous outage; E0000 rearms reporting.
-        self._last_published_esphome_error_code: str | None = None
         self._reconnect_requested = asyncio.Event()
         self._poll_interval_event = asyncio.Event()  # set by set_poll_interval() in persistent mode
         self._connection_allowed = asyncio.Event()
@@ -678,11 +685,15 @@ class ServiceMode:
             try:
                 await self._stop_esphome_log_streaming()
             finally:
+                self.incidents.close()
                 await self.mqtt_service.stop()
 
     async def _run_service(self, device_id, interval):
         # Clear stale retained messages and publish initial status
         await self._clear_stale_retained_topics()
+        await self.incidents.diagnostics("centralDevice")
+        if esphome_host:
+            await self.incidents.diagnostics("esphomeProxy")
         await self._publish_esphome_proxy_status()
         await self._publish_esphome_proxy_discovery()
         await self._publish_ha_discovery()
@@ -730,7 +741,6 @@ class ServiceMode:
             self.client.DeviceIdentification += self.on_device_identification
             bluetooth_connector.connection_status_changed_handlers += self.on_connection_status_changed
 
-            await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.clear_error())
             await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/connected", f"Connecting to {device_id} ...")
             await self._set_ble_status("connecting", device_address=device_id)
 
@@ -921,7 +931,7 @@ class ServiceMode:
                 )
             except BLEPeripheralTimeoutError as e:
                 logger.warning("BLE Timeout — initiating recovery protocol.")
-                await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0003, str(e)))
+                await self.incidents.failed(E0003, evidence(bluetooth_connector, e), str(e))
                 try:
                     await self.client.disconnect()
                 except Exception:
@@ -940,34 +950,21 @@ class ServiceMode:
                 except asyncio.TimeoutError:
                     pass
             except ESPHomeDeviceNotFoundError as e:
-                # ESP32 TCP connected fine, but Geberit not visible via BLE proxy.
-                msg = (
-                    f"{e} — "
-                    "Try in order: "
-                    "1) Power cycle the Geberit. "
-                    "2) Move the ESP32 closer to the Geberit. "
-                    "3) Restart the ESP32."
-                )
+                obs = evidence(bluetooth_connector, e)
+                msg = f"{obs['stage']}: {str(e) or type(e).__name__}"
                 logger.warning(msg)
-                await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0002, msg))
+                await self.incidents.failed(E0002, obs, msg)
                 await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/connected", str(False))
                 await self._set_ble_status("error", error_msg=msg, error_code=E0002.code, error_hint=E0002.hint)
-                await self._update_esphome_proxy_state(connected=False, error=str(e), error_code=E0002.code, error_hint=E0002.hint)
                 try:
                     await asyncio.wait_for(self._shutdown_event.wait(), timeout=30)
                 except asyncio.TimeoutError:
                     pass
             except BleakError as e:
-                # Generic local BLE error (no ESPHome involved).
-                msg = (
-                    f"{e} — "
-                    "Try in order: "
-                    "1) Power cycle the Geberit. "
-                    "2) Restart the Bluetooth service on the host machine. "
-                    "3) Restart the host machine."
-                )
+                obs = evidence(bluetooth_connector, e)
+                msg = f"{obs['stage']}: {str(e) or type(e).__name__}"
                 logger.warning(msg)
-                await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0003, msg))
+                await self.incidents.failed(E0003, obs, msg)
                 await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/connected", str(False))
                 await self._set_ble_status("error", error_msg=msg, error_code=E0003.code, error_hint=E0003.hint.replace("<BT-ADDRESS>", device_id))
                 try:
@@ -975,18 +972,10 @@ class ServiceMode:
                 except asyncio.TimeoutError:
                     pass
             except asyncio.TimeoutError as e:
-                # BleakClient.connect() timed out (e.g. after le-connection-abort-by-local
-                # retries exhausted). Not a BleakError subclass — must be caught explicitly
-                # or it falls through to handle_exception() → sys.exit(1).
-                msg = (
-                    f"BLE connect timed out — "
-                    "Try in order: "
-                    "1) Power cycle the Geberit. "
-                    "2) Restart the Bluetooth service on the host machine. "
-                    "3) Restart the host machine."
-                )
+                obs = evidence(bluetooth_connector, e)
+                msg = f"{obs['stage']}: {str(e) or type(e).__name__}"
                 logger.warning(msg)
-                await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/error", ErrorManager.to_json(E0003, msg))
+                await self.incidents.failed(E0003, obs, msg)
                 await self.mqtt_service.send_data_async(f"{self.mqttConfig['topic']}/centralDevice/connected", str(False))
                 await self._set_ble_status("error", error_msg=msg, error_code=E0003.code, error_hint=E0003.hint.replace("<BT-ADDRESS>", device_id))
                 try:
@@ -994,7 +983,20 @@ class ServiceMode:
                 except asyncio.TimeoutError:
                     pass
             except Exception as e:
-                await self.handle_exception(e)
+                obs = evidence(bluetooth_connector, e)
+                if obs["stage"] != "gatt_notify" and not (obs.get("socket_failure") or obs.get("ble_response")):
+                    await self.handle_exception(e)
+                else:
+                    logger.warning("Failure during %s", obs["stage"], exc_info=True)
+                    if obs.get("socket_failure"):
+                        await self._update_esphome_proxy_state(connected=False, error=str(e),
+                            error_code=E1002.code, error_hint=E1002.hint, failure_evidence=obs)
+                    else:
+                        await self.incidents.failed(E0003 if obs.get("ble_response") else E7002, obs, str(e))
+                    try:
+                        await asyncio.wait_for(self._shutdown_event.wait(), timeout=30)
+                    except asyncio.TimeoutError:
+                        pass
             finally:
                 # On shutdown, publish disconnected status to MQTT BEFORE the
                 # slow BLE disconnect (which may be cancelled by ApiMode).
@@ -1008,7 +1010,7 @@ class ServiceMode:
                 await self._set_ble_status("disconnected")
                 # Update ESP32 proxy disconnected state
                 if esphome_host:
-                    await self._update_esphome_proxy_state(connected=False, error="No error", error_code="E0000")
+                    await self._update_esphome_proxy_state(connected=False)
 
 
     async def _set_ble_status(self, status: str, device_name=None, device_address=None, error_msg=None, error_code=None, error_hint=None):
@@ -1061,6 +1063,7 @@ class ServiceMode:
 
     async def _on_poll_done(self, millis: int):
         self.device_state["last_poll_ms"] = millis
+        await self.incidents.recovered("centralDevice")
         # Capture connect times before resetting (non-zero only on first poll after reconnect)
         _ble_ms         = self.device_state.get("last_ble_ms")
         _esphome_api_ms = self.device_state.get("last_esphome_api_ms")
@@ -1080,7 +1083,7 @@ class ServiceMode:
         if self.on_state_updated:
             await self.on_state_updated(self.device_state.copy())
 
-    async def _update_esphome_proxy_state(self, connected=None, name=None, error=None, error_code=None, error_hint=None, wifi_rssi=None, free_heap=None, max_free_block=None, min_free_heap=None, uptime=None, reset_reason=None, bssid=None, diagnostics_updated_at=None):
+    async def _update_esphome_proxy_state(self, connected=None, name=None, error=None, error_code=None, error_hint=None, wifi_rssi=None, free_heap=None, max_free_block=None, min_free_heap=None, uptime=None, reset_reason=None, bssid=None, diagnostics_updated_at=None, failure_evidence=None):
         """Update ESPHome proxy state and publish to MQTT."""
         if connected is not None:
             self.esphome_proxy_state["connected"] = connected
@@ -1092,6 +1095,12 @@ class ServiceMode:
             self.esphome_proxy_state["error_code"] = error_code
             if error_code == "E0000":
                 self.esphome_proxy_state["error_hint"] = ""  # clear stale hint on success
+        if error_code == "E0000":
+            await self.incidents.recovered("esphomeProxy")
+        elif error_code in ("E1001", "E1002", "E2005"):
+            await self.incidents.failed({"E1001": E1001, "E1002": E1002, "E2005": E2005}[error_code],
+                                        failure_evidence or {"stage": "api", "observed_at": stamp()},
+                                        error)
         if error_hint is not None:
             self.esphome_proxy_state["error_hint"] = error_hint
         if wifi_rssi is not None:
@@ -1159,25 +1168,6 @@ class ServiceMode:
                 f"{topic}/esphomeProxy/connected",
                 "false"
             )
-
-        # Proxy errors describe a state transition. Publishing the same code
-        # with a fresh timestamp on every poll creates duplicate FHEM alarms.
-        # Publish each code once until a different code (including E0000)
-        # occurs. Repeated failures remain visible in the regular log.
-        error_code = self.esphome_proxy_state["error_code"]
-        if error_code != self._last_published_esphome_error_code:
-            error_msg = self.esphome_proxy_state["error"]
-            error_hint = self.esphome_proxy_state.get("error_hint", "")
-            if error_code == "E0000":
-                error_json = ErrorManager.clear_error()
-            else:
-                from aquaclean_console_app.ErrorCodes import ErrorCode
-                temp_error = ErrorCode(error_code, error_msg, "ESP32", "ERROR", error_hint)
-                error_json = ErrorManager.to_json(temp_error, include_timestamp=True)
-            await self.mqtt_service.send_data_async(
-                f"{topic}/esphomeProxy/error", error_json
-            )
-            self._last_published_esphome_error_code = error_code
 
         # Publish WiFi signal strength
         wifi_rssi = self.esphome_proxy_state.get("wifi_rssi")
@@ -1295,8 +1285,7 @@ class ServiceMode:
 
         Topics cleared:
         - centralDevice/error: clear any error from the previous session so the
-          UI shows a clean state immediately (also cleared before each BLE connect
-          in persistent mode, but NOT in on-demand mode).
+          UI starts with a clean state. Reconnect attempts never clear a poll fault.
         - centralDevice/connected/centralDevice/error: dead topic left over from
           a bug where the error topic was accidentally nested under connected/.
           The broker retains the last message; nothing ever publishes here again.
@@ -1305,6 +1294,9 @@ class ServiceMode:
         try:
             await self.mqtt_service.send_data_async(
                 f"{topic}/centralDevice/error", ErrorManager.clear_error()
+            )
+            await self.mqtt_service.send_data_async(
+                f"{topic}/esphomeProxy/error", ErrorManager.clear_error()
             )
             await self.mqtt_service.send_data_async(
                 f"{topic}/centralDevice/connected/centralDevice/error", ""
@@ -1900,9 +1892,7 @@ class ApiMode:
                         pass
                     self._esphome_connector = None
                     self._esphome_client = None
-                    await self.service._update_esphome_proxy_state(
-                        connected=False, error="No error", error_code="E0000"
-                    )
+                    await self.service._update_esphome_proxy_state(connected=False)
         await self.rest_api.broadcast_state(self.service.device_state.copy())
         return {"status": "success", "esphome_api_connection": value}
 
@@ -1930,180 +1920,210 @@ class ApiMode:
             await self.set_profile_setting(setting_id, value)
         except Exception as e:
             logger.warning(f"MQTT set_profile_setting({setting_id}, {value}) failed: {e}")
+            self.service.mqtt_service.command_failure("set_profile_setting", e)
 
     async def _on_mqtt_set_common_setting(self, setting_id: int, value: int):
         try:
             await self.set_common_setting(setting_id, value)
         except Exception as e:
             logger.warning(f"MQTT set_common_setting({setting_id}, {value}) failed: {e}")
+            self.service.mqtt_service.command_failure("set_common_setting", e)
 
     async def _on_mqtt_toggle_lid(self):
         try:
             await self.run_command("toggle-lid")
         except Exception as e:
             logger.warning(f"MQTT toggle-lid failed: {e}")
+            self.service.mqtt_service.command_failure("toggle-lid", e)
 
     async def _on_mqtt_toggle_anal(self):
         try:
             await self.run_command("toggle-anal")
         except Exception as e:
             logger.warning(f"MQTT toggle-anal failed: {e}")
+            self.service.mqtt_service.command_failure("toggle-anal", e)
 
     async def _on_mqtt_toggle_dryer(self):
         try:
             await self.run_command("toggle-dryer")
         except Exception as e:
             logger.warning(f"MQTT toggle-dryer failed: {e}")
+            self.service.mqtt_service.command_failure("toggle-dryer", e)
 
     async def _on_mqtt_toggle_lady(self):
         try:
             await self.run_command("toggle-lady")
         except Exception as e:
             logger.warning(f"MQTT toggle-lady failed: {e}")
+            self.service.mqtt_service.command_failure("toggle-lady", e)
 
     async def _on_mqtt_toggle_orientation_light(self):
         try:
             await self.run_command("toggle-orientation-light")
         except Exception as e:
             logger.warning(f"MQTT toggle-orientation-light failed: {e}")
+            self.service.mqtt_service.command_failure("toggle-orientation-light", e)
 
     async def _on_mqtt_stop(self):
         try:
             await self.run_command("stop")
         except Exception as e:
             logger.warning(f"MQTT stop failed: {e}")
+            self.service.mqtt_service.command_failure("stop", e)
 
     async def _on_mqtt_orientation_light_off(self):
         try:
             await self.run_command("orientation-light-off")
         except Exception as e:
             logger.warning(f"MQTT orientation-light-off failed: {e}")
+            self.service.mqtt_service.command_failure("orientation-light-off", e)
 
     async def _on_mqtt_orientation_light_on(self):
         try:
             await self.run_command("orientation-light-on")
         except Exception as e:
             logger.warning(f"MQTT orientation-light-on failed: {e}")
+            self.service.mqtt_service.command_failure("orientation-light-on", e)
 
     async def _on_mqtt_orientation_light_when_approached(self):
         try:
             await self.run_command("orientation-light-when-approached")
         except Exception as e:
             logger.warning(f"MQTT orientation-light-when-approached failed: {e}")
+            self.service.mqtt_service.command_failure("orientation-light-when-approached", e)
 
     async def _on_mqtt_toggle_odour_extraction(self):
         try:
             await self.run_command("toggle-odour-extraction")
         except Exception as e:
             logger.warning(f"MQTT toggle-odour-extraction failed: {e}")
+            self.service.mqtt_service.command_failure("toggle-odour-extraction", e)
 
     async def _on_mqtt_odour_extraction_run_on(self):
         try:
             await self.run_command("odour-extraction-run-on")
         except Exception as e:
             logger.warning(f"MQTT odour-extraction-run-on failed: {e}")
+            self.service.mqtt_service.command_failure("odour-extraction-run-on", e)
 
     async def _on_mqtt_trigger_flush_manually(self):
         try:
             await self.run_command("trigger-flush-manually")
         except Exception as e:
             logger.warning(f"MQTT trigger-flush-manually failed: {e}")
+            self.service.mqtt_service.command_failure("trigger-flush-manually", e)
 
     async def _on_mqtt_prepare_descaling(self):
         try:
             await self.run_command("prepare-descaling")
         except Exception as e:
             logger.warning(f"MQTT prepare-descaling failed: {e}")
+            self.service.mqtt_service.command_failure("prepare-descaling", e)
 
     async def _on_mqtt_confirm_descaling(self):
         try:
             await self.run_command("confirm-descaling")
         except Exception as e:
             logger.warning(f"MQTT confirm-descaling failed: {e}")
+            self.service.mqtt_service.command_failure("confirm-descaling", e)
 
     async def _on_mqtt_cancel_descaling(self):
         try:
             await self.run_command("cancel-descaling")
         except Exception as e:
             logger.warning(f"MQTT cancel-descaling failed: {e}")
+            self.service.mqtt_service.command_failure("cancel-descaling", e)
 
     async def _on_mqtt_postpone_descaling(self):
         try:
             await self.run_command("postpone-descaling")
         except Exception as e:
             logger.warning(f"MQTT postpone-descaling failed: {e}")
+            self.service.mqtt_service.command_failure("postpone-descaling", e)
 
     async def _on_mqtt_start_cleaning_device(self):
         try:
             await self.run_command("start-cleaning-device")
         except Exception as e:
             logger.warning(f"MQTT start-cleaning-device failed: {e}")
+            self.service.mqtt_service.command_failure("start-cleaning-device", e)
 
     async def _on_mqtt_execute_next_cleaning_step(self):
         try:
             await self.run_command("execute-next-cleaning-step")
         except Exception as e:
             logger.warning(f"MQTT execute-next-cleaning-step failed: {e}")
+            self.service.mqtt_service.command_failure("execute-next-cleaning-step", e)
 
     async def _on_mqtt_start_lid_calibration(self):
         try:
             await self.run_command("start-lid-calibration")
         except Exception as e:
             logger.warning(f"MQTT start-lid-calibration failed: {e}")
+            self.service.mqtt_service.command_failure("start-lid-calibration", e)
 
     async def _on_mqtt_lid_offset_save(self):
         try:
             await self.run_command("lid-offset-save")
         except Exception as e:
             logger.warning(f"MQTT lid-offset-save failed: {e}")
+            self.service.mqtt_service.command_failure("lid-offset-save", e)
 
     async def _on_mqtt_lid_offset_increment(self):
         try:
             await self.run_command("lid-offset-increment")
         except Exception as e:
             logger.warning(f"MQTT lid-offset-increment failed: {e}")
+            self.service.mqtt_service.command_failure("lid-offset-increment", e)
 
     async def _on_mqtt_lid_offset_decrement(self):
         try:
             await self.run_command("lid-offset-decrement")
         except Exception as e:
             logger.warning(f"MQTT lid-offset-decrement failed: {e}")
+            self.service.mqtt_service.command_failure("lid-offset-decrement", e)
 
     async def _on_mqtt_reset_filter_counter(self):
         try:
             await self.run_command("reset-filter-counter")
         except Exception as e:
             logger.warning(f"MQTT reset-filter-counter failed: {e}")
+            self.service.mqtt_service.command_failure("reset-filter-counter", e)
 
     async def _on_mqtt_set_ble_connection(self, value: str):
         try:
             await self.set_ble_connection(value)
         except Exception as e:
             logger.warning(f"MQTT set_ble_connection({value!r}) failed: {e}")
+            self.service.mqtt_service.command_failure("set_ble_connection", e)
 
     async def _on_mqtt_set_esphome_api_connection(self, value: str):
         try:
             await self.set_esphome_api_connection(value)
         except Exception as e:
             logger.warning(f"MQTT set_esphome_api_connection({value!r}) failed: {e}")
+            self.service.mqtt_service.command_failure("set_esphome_api_connection", e)
 
     async def _on_mqtt_set_poll_interval(self, value: float):
         try:
             await self.set_poll_interval(value)
         except Exception as e:
             logger.warning(f"MQTT set_poll_interval({value}) failed: {e}")
+            self.service.mqtt_service.command_failure("set_poll_interval", e)
 
     async def _on_mqtt_connect(self):
         try:
             await self.do_connect()
         except Exception as e:
             logger.warning(f"MQTT connect failed: {e}")
+            self.service.mqtt_service.command_failure("connect", e)
 
     async def _on_mqtt_disconnect(self):
         try:
             await self.do_disconnect()
         except Exception as e:
             logger.warning(f"MQTT disconnect failed: {e}")
+            self.service.mqtt_service.command_failure("disconnect", e)
 
     # --- REST endpoint implementations ---
 
@@ -2192,18 +2212,21 @@ class ApiMode:
             await self.esp32_connect()
         except Exception as e:
             logger.warning(f"MQTT esp32_connect failed: {e}")
+            self.service.mqtt_service.command_failure("esp32_connect", e)
 
     async def _on_mqtt_esp32_disconnect(self):
         try:
             await self.esp32_disconnect()
         except Exception as e:
             logger.warning(f"MQTT esp32_disconnect failed: {e}")
+            self.service.mqtt_service.command_failure("esp32_disconnect", e)
 
     async def _on_mqtt_esp32_restart(self):
         try:
             await self.esp32_restart()
         except Exception as e:
             logger.warning(f"MQTT esp32_restart failed: {e}")
+            self.service.mqtt_service.command_failure("esp32_restart", e)
 
     # --- Data query endpoints ---
 
@@ -2635,7 +2658,7 @@ class ApiMode:
                 if not shared:
                     await connector.disconnect()
 
-    async def _set_esphome_api_health(self, online: bool, error_code=None, message: str = ""):
+    async def _set_esphome_api_health(self, online: bool, error_code=None, message: str = "", failure_evidence=None):
         """Gate background polls and publish a network-state transition.
 
         Called by the watchdog and by a failed BLE operation *while holding*
@@ -2669,7 +2692,7 @@ class ApiMode:
                 )
             if error_code is not None:
                 await self.service._update_esphome_proxy_state(
-                    connected=False, error=message,
+                    connected=False, error=message, failure_evidence=failure_evidence,
                     error_code=error_code.code, error_hint=error_code.hint
                 )
 
@@ -2716,6 +2739,7 @@ class ApiMode:
             connector.connection_status_changed_handlers += self.service.on_connection_status_changed
             factory = AquaCleanClientFactory(connector)
             client = factory.create_client()
+        operation_complete = False
         _exc = None
         _ec = None
         try:
@@ -2791,21 +2815,34 @@ class ApiMode:
                 result = {**result, **timing}
             else:
                 result = timing
+            operation_complete = True
             return result
         except Exception as e:
             _exc = e
+            obs = evidence(connector, e)
+            logger.warning("Failure during %s: %r", obs["stage"], e, exc_info=True)
         finally:
+            ble_client = getattr(connector, "client", None)
             try:
                 if use_persistent:
                     await connector.disconnect_ble_only()  # Keep ESP32 API TCP alive for next request
                 else:
                     await connector.disconnect()           # Full teardown (original behavior)
-            except Exception:
-                pass
+            except Exception as cleanup:
+                logger.warning("BLE cleanup failed: %r", cleanup, exc_info=True)
+                if _exc is not None:
+                    obs.setdefault("cleanup", []).append(
+                        {"stage": "disconnect", "at": stamp(), "exception": repr(cleanup)})
             if _exc is not None:
+                if getattr(ble_client, "cleanup_errors", None):
+                    obs.setdefault("cleanup", []).extend(ble_client.cleanup_errors)
                 # Map exception to error code so webapp shows the right status.
                 if isinstance(_exc, UnsupportedDeviceError):
                     _ec = E0010
+                elif obs.get("socket_failure"):
+                    _ec = E1002
+                elif obs.get("ble_response"):
+                    _ec = E0003
                 elif isinstance(_exc, BLEPeripheralTimeoutError):
                     _ec = E0003
                 elif isinstance(_exc, ESPHomeConnectionError):
@@ -2815,16 +2852,17 @@ class ApiMode:
                 elif isinstance(_exc, BleakError):
                     _ec = E0003
                 elif isinstance(_exc, asyncio.TimeoutError):
-                    _ec = E0003
+                    _ec = E7002 if obs["stage"] == "gatt_notify" else E0003
                 else:
                     _ec = E7002
                 _hint = _exc.hint() if isinstance(_exc, UnsupportedDeviceError) else _ec.hint.replace("<BT-ADDRESS>", device_id)
-                await self.service._set_ble_status("error", error_msg=str(_exc) or _ec.message, error_code=_ec.code, error_hint=_hint)
+                await self.service._set_ble_status("error", error_msg=f"{obs['stage']}: {str(_exc) or _ec.message}",
+                                                   error_code=_ec.code, error_hint=_hint)
                 if esphome_host and _ec.code in ("E1001", "E1002"):
                     # Set the gate while _on_demand_lock is still held, before
                     # the exception reaches the background poll loop.
-                    await self._set_esphome_api_health(False, _ec, str(_exc))
-            else:
+                    await self._set_esphome_api_health(False, _ec, str(_exc), obs)
+            elif operation_complete:
                 await self.service._set_ble_status("disconnected")
                 if esphome_host:
                     # A successful BLE operation proves this API path is usable.
@@ -2841,7 +2879,11 @@ class ApiMode:
                             connected=False, error="No error", error_code="E0000"
                         )
         if _exc is not None:
-            ApiMode._http_error(503, _ec, str(_exc))
+            message = f"{obs['stage']}: {str(_exc) or type(_exc).__name__}"
+            failure = HTTPException(status_code=503, detail={
+                "status": "error", "error": ErrorManager.to_dict(_ec, message)})
+            failure.poll_evidence = obs
+            raise failure from _exc
 
     async def _probe_esphome_proxy_unlocked_for_restart(self):
         """Verify ESPHome before rebooting; caller must hold _on_demand_lock."""
@@ -3012,6 +3054,10 @@ class ApiMode:
                             await self._trigger_esphome_restart(_consecutive_ble_failures)
                     _consecutive_ble_failures = 0
                 await asyncio.sleep(_CIRCUIT_OPEN_SLEEP)
+                if self._poll_interval <= 0 or self.ble_connection != "on-demand":
+                    continue
+                if self._shutdown_event.is_set():
+                    return
 
             # Set poll_epoch before the poll so the web UI countdown does not
             # reset to 100% when results arrive — the epoch already lags by the
@@ -3039,7 +3085,7 @@ class ApiMode:
                     if result is None:
                         continue  # watchdog went offline while waiting for the BLE lock
                 # Skipped attempts return above. Only a complete poll is recovery.
-                await self.service.mqtt_service.clear_poll_error()
+                await self.service.incidents.recovered("centralDevice")
                 # Success — close circuit.
                 if _consecutive_poll_failures > 0:
                     logger.info(f"Poll recovered after {_consecutive_poll_failures} consecutive failure(s)")
@@ -3099,24 +3145,24 @@ class ApiMode:
                 _consecutive_poll_failures += 1
                 _consecutive_ble_failures += 1
                 logger.warning(f"On-demand poll: Geberit not found via ESP32 (failure #{_consecutive_poll_failures}): {e}")
-                await self.service.mqtt_service.send_poll_error(
-                    f"{topic}/centralDevice/error", ErrorManager.to_json(E0002, str(e)))
+                await self.service.incidents.failed(E0002,
+                    {"stage": "ble_scan", "observed_at": stamp(), "exception": repr(e)}, str(e))
                 if _consecutive_poll_failures == _CIRCUIT_OPEN_THRESHOLD:
                     logger.warning(f"Circuit open after {_consecutive_poll_failures} failures — probing every {_CIRCUIT_OPEN_SLEEP}s")
             except BleakError as e:
                 _consecutive_poll_failures += 1
                 _consecutive_ble_failures = 0
                 logger.warning(f"On-demand poll: BLE error (failure #{_consecutive_poll_failures}): {e}")
-                await self.service.mqtt_service.send_poll_error(
-                    f"{topic}/centralDevice/error", ErrorManager.to_json(E0003, str(e)))
+                await self.service.incidents.failed(E0003,
+                    {"stage": "unknown", "observed_at": stamp(), "exception": repr(e)}, str(e))
                 if _consecutive_poll_failures == _CIRCUIT_OPEN_THRESHOLD:
                     logger.warning(f"Circuit open after {_consecutive_poll_failures} failures — probing every {_CIRCUIT_OPEN_SLEEP}s")
             except asyncio.TimeoutError as e:
                 _consecutive_poll_failures += 1
                 _consecutive_ble_failures = 0
                 logger.warning(f"On-demand poll: BLE connect timeout (failure #{_consecutive_poll_failures}): {e}")
-                await self.service.mqtt_service.send_poll_error(
-                    f"{topic}/centralDevice/error", ErrorManager.to_json(E0003, str(e)))
+                await self.service.incidents.failed(E0003,
+                    {"stage": "unknown", "observed_at": stamp(), "exception": repr(e)}, str(e))
                 if _consecutive_poll_failures == _CIRCUIT_OPEN_THRESHOLD:
                     logger.warning(f"Circuit open after {_consecutive_poll_failures} failures — probing every {_CIRCUIT_OPEN_SLEEP}s")
             except HTTPException as e:
@@ -3140,17 +3186,19 @@ class ApiMode:
                     pass
                 else:
                     temp_ec = ErrorCode(ec_code, ec_msg, "BLE", "ERROR", ec_hint)
-                    publish = (self.service.mqtt_service.send_poll_error
-                               if ec_code in ("E0002", "E0003", "E7002")
-                               else self.service.mqtt_service.send_data_async)
-                    await publish(f"{topic}/centralDevice/error", ErrorManager.to_json(temp_ec))
+                    if ec_code in ("E0002", "E0003", "E7002"):
+                        await self.service.incidents.failed(temp_ec, getattr(e, "poll_evidence", {}))
+                    else:
+                        await self.service.mqtt_service.send_data_async(
+                            f"{topic}/centralDevice/error", ErrorManager.to_json(temp_ec))
                 if _consecutive_poll_failures == _CIRCUIT_OPEN_THRESHOLD:
                     logger.warning(f"Circuit open after {_consecutive_poll_failures} failures — probing every {_CIRCUIT_OPEN_SLEEP}s")
             except Exception as e:
                 _consecutive_poll_failures += 1
                 _consecutive_ble_failures = 0
                 logger.warning(f"On-demand poll failed (failure #{_consecutive_poll_failures}): {e}")
-                await self.service.mqtt_service.send_poll_error(f"{topic}/centralDevice/error", ErrorManager.to_json(E7002, str(e)))
+                await self.service.incidents.failed(E7002,
+                    {"stage": "poll", "observed_at": stamp(), "exception": repr(e)}, str(e))
                 if _consecutive_poll_failures == _CIRCUIT_OPEN_THRESHOLD:
                     logger.warning(f"Circuit open after {_consecutive_poll_failures} failures — probing every {_CIRCUIT_OPEN_SLEEP}s")
 

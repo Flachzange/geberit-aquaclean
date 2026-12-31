@@ -18,7 +18,7 @@ Categories:
 """
 
 from typing import NamedTuple
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 
 
@@ -48,23 +48,12 @@ E0001 = ErrorCode(
          "Check that your Bluetooth adapter is enabled and recognised by the OS.",
 )
 E0002 = ErrorCode(
-    "E0002", "BLE device not found (ESP32 proxy)", "BLE", "ERROR",
-    hint="AquaClean not found via the ESP32 BLE proxy. Check BLE range, "
-         "competing connections, and the proxy BLE scanner.",
+    "E0002", "No target advertisement observed during the scan", "BLE", "ERROR",
+    hint="Check the scan results and ESPHome API status.",
 )
 E0003 = ErrorCode(
-    "E0003", "BLE connection timeout", "BLE", "ERROR",
-    hint="The toilet was found but did not respond in time. "
-         "If the Geberit Home App is open or was recently closed: close the app completely — "
-         "the bridge and the app cannot share a BLE connection. "
-         "The bridge will auto-recover within 1-2 polls once the app is closed. "
-         "If you just pressed a button (e.g. Toggle Lid), this is normal — "
-         "the connection briefly resets after a command and polling resumes automatically within 1-2 minutes. "
-         "If this error appears without any of the above: "
-         "1) Wait 2 minutes — it often recovers by itself. "
-         "2) Power-cycle the Geberit AquaClean (unplug for 10 seconds). "
-         "3) Restart the Bluetooth adapter on the host. "
-         "If using an ESP32 proxy, also power-cycle it.",
+    "E0003", "BLE operation failed", "BLE", "ERROR",
+    hint="Check the failed operation and the accompanying transport diagnostics.",
 )
 E0004 = ErrorCode(
     "E0004", "GATT service not found", "BLE", "ERROR",
@@ -359,7 +348,7 @@ class ErrorManager:
             data["doc_url"] = error_code.doc_url
 
         if include_timestamp:
-            data["timestamp"] = datetime.utcnow().isoformat() + "Z"
+            data["timestamp"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
         return json.dumps(data)
 

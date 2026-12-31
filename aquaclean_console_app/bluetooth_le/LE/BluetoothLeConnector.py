@@ -111,6 +111,9 @@ class BluetoothLeConnector(IBluetoothLeConnector):
 
 
     async def connect_async(self, device_id):
+        self.failure_stage = "api" if self.esphome_host else "ble_connect"
+        self.observations = {}
+        self.secondary = []
         _key = device_id.upper()
         BluetoothLeConnector._active_generation[_key] = (
             BluetoothLeConnector._active_generation.get(_key, 0) + 1
@@ -124,6 +127,7 @@ class BluetoothLeConnector(IBluetoothLeConnector):
                     await self._connect_via_esphome(device_id)
                 else:
                     await self._connect_local(device_id)
+                self.failure_stage = "device_response"
                 return
             except BleakGATTProtocolError as exc:
                 if (
@@ -215,6 +219,7 @@ class BluetoothLeConnector(IBluetoothLeConnector):
 
         self.last_esphome_api_ms = None  # No ESP32 proxy
         self.last_ble_ms = int((time.perf_counter() - t0) * 1000)
+        self.failure_stage = "gatt_services"
         await self._post_connect()
 
     async def _get_ble_device_via_ha(self, device_id: str):
@@ -522,6 +527,8 @@ class BluetoothLeConnector(IBluetoothLeConnector):
         # also samples independently via the watchdog when BLE is unavailable.
         await self._read_esphome_diagnostics_async()
 
+        self.failure_stage = "ble_scan"
+        self.observations["api_verified_at"] = datetime.now(timezone.utc).isoformat()
         t_ble = time.perf_counter()  # BLE timing starts after ESP32 API is ready
 
         mac_int = int(device_id.replace(":", ""), 16)
@@ -572,15 +579,11 @@ class BluetoothLeConnector(IBluetoothLeConnector):
                 f"unique_addresses={len(seen_addresses)}, "
                 f"top_seen=[{addr_strs}]"
             )
-            # Check the very same connection that carried BLE advertisements.
-            # If it is broken, classify E1001/E1002 instead of E0002. If it
-            # works, report E0002 now; never silently retry or suppress it.
+            self.observations.update(scan_seconds=self.SCAN_TIMEOUT_S, packets=total_packets,
+                                     unique_addresses=len(seen_addresses), target_match=False)
             await self.verify_esphome_api(api)
-            hint = (
-                "scanner may be stuck or subscription slot in use"
-                if total_packets == 0
-                else "device not advertising"
-            )
+            self.observations["api_after_scan_at"] = datetime.now(timezone.utc).isoformat()
+            hint = "no advertisements from the target device observed during the scan"
             raise ESPHomeDeviceNotFoundError(
                 f"AquaClean device {device_id} not found via ESPHome proxy at {self.esphome_host} "
                 f"(received {total_packets} total BLE advertisement packet(s) during "
@@ -598,18 +601,25 @@ class BluetoothLeConnector(IBluetoothLeConnector):
         # Connect to BLE device using the known address_type.
         # unsub_adv is kept alive through the connect (see trap 7 above).
         logger.debug(f"Creating ESPHomeAPIClient for {device_id} (address_type={address_type})")
+        self.failure_stage = "ble_connect"
+        self.observations.update(packets=total_packets, target_match=True)
         self.client = ESPHomeAPIClient(api, device_id, self._on_disconnected, address_type, self._esphome_feature_flags)
         try:
             await self.client.connect(timeout=30.0)
             logger.info(f"BLE connection successful with address_type={address_type}")
         except Exception as e:
             logger.warning(f"BLE connection failed with address_type={address_type}: {e}")
-            unsub_adv()
+            try:
+                unsub_adv()
+            except Exception as cleanup:
+                self.secondary.append({"stage": "unsubscribe", "exception": repr(cleanup),
+                                       "at": datetime.now(timezone.utc).isoformat()})
             self._esphome_unsub_adv = None
             raise
 
         self.last_ble_ms = int((time.perf_counter() - t_ble) * 1000)
         logger.debug(f"BLE connect complete ({self.last_ble_ms} ms)")
+        self.failure_stage = "gatt_services"
         await self._post_connect()
 
 
@@ -731,7 +741,7 @@ class BluetoothLeConnector(IBluetoothLeConnector):
                     await self.client.stop_notify(notify_uuid_str)
                 except Exception:
                     pass
-            await self.client.start_notify(notify_uuid_str, self._on_data_received)
+            await self._register_notify(notify_uuid_str)
             self._subscribed_characteristics.append(self.BULK_CHAR_BULK_READ_0_UUID)
             logger.debug(f"Alba notify subscribed: {notify_uuid_str}")
             if hasattr(self.client, '_acquire_mtu'):
@@ -812,11 +822,18 @@ class BluetoothLeConnector(IBluetoothLeConnector):
                                 logger.debug(f"Preemptive stop_notify OK: {characteristic.uuid}")
                             except Exception as _stop_exc:
                                 logger.debug(f"Preemptive stop_notify failed (expected if not notifying): {characteristic.uuid}: {type(_stop_exc).__name__}: {_stop_exc}")
-                        await self.client.start_notify(characteristic, self._on_data_received)
+                        await self._register_notify(characteristic)
                         self._subscribed_characteristics.append(characteristic)
         if not matched:
             logger.debug(f"_list_services: service {self.SERVICE_UUID} not found — no notifications subscribed")
 
+
+    async def _register_notify(self, characteristic):
+        self.failure_stage = "gatt_notify"
+        self.observations["notify_uuid"] = str(getattr(characteristic, "uuid", characteristic))
+        self.observations["registered"] = len(self._subscribed_characteristics)
+        await self.client.start_notify(characteristic, self._on_data_received)
+        self.failure_stage = "device_response"
 
     async def _on_data_received(self, sender, data):
         if self._my_generation > 0 and self._generation_key:

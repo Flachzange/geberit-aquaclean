@@ -1,5 +1,6 @@
 
 import asyncio
+import json
 import logging
 
 import paho.mqtt.client as mqtt_client
@@ -544,6 +545,17 @@ class MqttService:
         for topic, value in self._retained_state.items():
             self._publish_retained(topic, value)
         logger.info("MQTT retained state replay requested (%d topics)", len(self._retained_state))
+
+    def command_failure(self, command, error):
+        """One-shot response. Never replay a command failure as current state."""
+        if self._stopping.is_set() or not self.mqttc.is_connected():
+            return
+        try:
+            self.mqttc.publish(f"{self.mqttConfig['topic']}/centralDevice/commandFailure",
+                               json.dumps({"command": command, "detail": getattr(error, "detail", str(error))},
+                                          default=str), retain=False)
+        except Exception:
+            logger.exception("Could not report MQTT command failure")
 
     async def send_poll_error(self, topic, payload):
         """Remember the exact publication so recovery cannot clear another fault."""

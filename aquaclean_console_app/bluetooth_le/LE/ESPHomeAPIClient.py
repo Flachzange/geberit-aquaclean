@@ -25,6 +25,7 @@ Usage:
 """
 
 import asyncio
+from datetime import datetime, timezone
 import logging
 from typing import Callable, Dict, Union
 from uuid import UUID
@@ -55,6 +56,7 @@ class ESPHomeAPIClient:
             address_type: BLE address type (0=PUBLIC, 1=RANDOM, default=0)
             feature_flags: ESP32 bluetooth_proxy_feature_flags from device_info (default=0)
         """
+        self.cleanup_errors = []
         self._api = api_client
         self._mac_address = mac_address
         self._mac_int = int(mac_address.replace(":", ""), 16)
@@ -104,6 +106,8 @@ class ESPHomeAPIClient:
         logger.debug(f"[ESPHomeAPIClient] Connecting to BLE device {self._mac_address} via ESP32 proxy")
         logger.silly(f"[ESPHomeAPIClient] Using feature_flags: {self._feature_flags}")
 
+        self.fetching_services = False
+        self.ble_failure = None
         # Create future to track connection state
         connected_future = asyncio.get_running_loop().create_future()
 
@@ -112,6 +116,7 @@ class ESPHomeAPIClient:
             logger.silly(f"[ESPHomeAPIClient] on_bluetooth_connection_state called: connected={connected}, mtu={mtu}, error={error}, future_done={connected_future.done()}")
             if not connected_future.done():
                 if error:
+                    self.ble_failure = {"status": error, "at": datetime.now(timezone.utc).isoformat()}
                     logger.error(f"[ESPHomeAPIClient] Connection error: {error}")
                     connected_future.set_exception(Exception(f"BLE connection error: {error}"))
                 elif connected:
@@ -158,7 +163,9 @@ class ESPHomeAPIClient:
             logger.info(f"[ESPHomeAPIClient] Successfully connected to {self._mac_address} (MTU: {mtu})")
 
             # Fetch GATT services and build UUID↔handle mappings
+            self.fetching_services = True
             await self._fetch_services()
+            self.fetching_services = False
 
             # Start notification worker to serialize processing
             # (FrameCollector uses threading.Lock across await points,
@@ -172,7 +179,8 @@ class ESPHomeAPIClient:
             self._is_connected = False
             if self._cancel_connection:
                 self._cancel_connection()
-            raise Exception(f"Connection timeout after {timeout}s")
+            stage = "GATT discovery" if self.fetching_services else "BLE connection"
+            raise asyncio.TimeoutError(f"{stage} timeout after {timeout}s")
         except Exception as e:
             logger.error(f"[ESPHomeAPIClient] Connection failed: {e}")
             self._is_connected = False
@@ -493,6 +501,8 @@ class ESPHomeAPIClient:
             logger.debug(f"[ESPHomeAPIClient] Disconnected from {self._mac_address} "
                          f"(confirmed={ble_confirmed_disconnect})")
         except Exception as e:
+            self.cleanup_errors.append({"stage": "ble_disconnect", "exception": repr(e),
+                                        "at": datetime.now(timezone.utc).isoformat()})
             logger.warning(f"[ESPHomeAPIClient] Error during BLE disconnect: {e}")
         finally:
             # Unsubscribe from connection state updates
